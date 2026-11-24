@@ -459,6 +459,38 @@ class TestGeneratedLimits:
         assert any('time budget' in limit and '40' in limit
                    for limit in doc['limits'])
 
+    def test_an_aborted_audit_discloses_what_it_never_probed(self):
+        doc = report.build(META, analysis=analysis(), header_audit=audit(
+            assets=[{'verdict': 'challenged'}], probed=1, requested=16,
+            challenge_aborted=True, skipped_after_challenge=15))
+        entry = next(limit for limit in doc['limits']
+                     if 'stopped at the first challenge' in limit)
+        assert '15' in entry
+
+    def test_an_audit_that_measured_nothing_is_listed_as_missing(self):
+        """A card with no findings reads as "we checked and it was fine".
+        Here nothing was checked, and the report has to say which it is."""
+        doc = report.build(META, analysis=analysis(), header_audit=audit(
+            assets=[{'verdict': 'challenged'}], probed=1, requested=16,
+            challenge_aborted=True, skipped_after_challenge=15))
+        entry = next(m for m in doc['missing']
+                     if m['what'] == 'Live header audit')
+        assert 'absence of evidence' in entry['why']
+        assert 'Allow-listing' in entry['how']
+
+    def test_an_audit_that_measured_something_is_not_listed_as_missing(self):
+        doc = report.build(META, analysis=analysis(), header_audit=audit(
+            assets=[{'verdict': 'conditional_ok'},
+                    {'verdict': 'challenged'}], probed=2, requested=16))
+        assert not any(m['what'] == 'Live header audit' for m in doc['missing'])
+
+    def test_a_healthy_audit_with_no_findings_is_not_called_missing(self):
+        """An origin that does everything right produces no findings. That
+        must not be confused with an audit that could not look."""
+        doc = report.build(META, analysis=analysis(), header_audit=audit(
+            assets=[{'verdict': 'conditional_ok'}], probed=1, requested=1))
+        assert not any(m['what'] == 'Live header audit' for m in doc['missing'])
+
     def test_challenged_probes_are_excluded_and_said_to_be(self):
         """Headers read off a CAPTCHA page describe the CAPTCHA page."""
         doc = report.build(META, analysis=analysis(), header_audit=audit(

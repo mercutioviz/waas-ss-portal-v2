@@ -342,7 +342,9 @@ def audit(targets, *, session=None, timeout=PROBE_TIMEOUT, sleep=time.sleep,
         'verdicts': verdicts,
         'assets': records,
     }
-    result['findings'] = build_findings(records)
+    result['findings'] = build_findings(
+        records, challenge_aborted=challenge_aborted,
+        selected=len(planned))
     return result
 
 
@@ -380,7 +382,12 @@ def _brief(records):
             for r in records[:8]]
 
 
-def build_findings(records):
+def build_findings(records, *, challenge_aborted=False, selected=None):
+    """`selected` is how many assets the audit set out to probe, which is not
+    `len(records)` once a challenge cuts the run short. Reporting "1 of 1
+    probed" for a run that covered one asset out of sixteen reads as a
+    complete audit that found nothing.
+    """
     findings = []
     usable = [r for r in records if r.get('verdict') not in
               (VERDICT_ERROR, VERDICT_CHALLENGED, VERDICT_BLOCKED)]
@@ -468,21 +475,39 @@ def build_findings(records):
 
     challenged = [r for r in records if r.get('verdict') == VERDICT_CHALLENGED]
     if challenged:
+        total = selected if selected is not None else len(records)
+        skipped = max(0, total - len(records))
+        usable = [r for r in records
+                  if r.get('verdict') not in (VERDICT_CHALLENGED, VERDICT_ERROR)]
         findings.append(_finding(
             'audit_challenged', 'warning', 'waas_config',
-            'Probing was challenged, and the audit stopped there',
-            f'{len(challenged)} probes received an HTML body in place of the asset, '
-            'which means WaaS challenged the request. The headers on those responses '
-            'describe the challenge page, not the asset, so they are excluded from '
-            'the conclusions above rather than quietly folded in, and the audit '
-            'stops rather than spending the remaining probes on the same page.\n\n'
-            'This is normally the portal\'s own egress IP being challenged after a '
-            'burst of probes, not a problem with the origin and not what crawlers '
-            'see. It also contaminates anything else this pull fetched afterwards — '
-            'check the robots.txt baseline before trusting it, and confirm with '
-            '`CaptchaState` in the WAF logs for this client IP.',
-            {'assets': _brief(challenged)},
-            impact=_of(challenged, records),
+            ('No usable header data: probing was challenged immediately'
+             if not usable else
+             'Probing was challenged, and the audit stopped there'),
+            f'{len(challenged)} probe(s) received an HTML body in place of the '
+            'asset, which means WaaS challenged the request. The headers on those '
+            'responses describe the challenge page, not the asset, so they are '
+            'excluded from the conclusions rather than quietly folded in, and the '
+            'audit stops rather than spending the remaining probes on the same '
+            'page.'
+            + (f' {skipped} of the {total} selected assets were never probed.'
+               if skipped else '')
+            + ('\n\nNothing here describes this origin\'s cache headers. The audit '
+               'did not find a problem and did not find an absence of one — it was '
+               'prevented from looking.' if not usable else '')
+            + '\n\nThe cause is normally WaaS Bot Mitigation on this portal\'s own '
+              'client rather than anything about the origin: the audit sends a '
+              'browser User-Agent, and a client that fingerprints as neither a '
+              'browser nor a known bot lands in an unclassified BotDB category '
+              'whose follow-up action is a CAPTCHA. That fires on request volume '
+              'far below any rate limit, so it is not avoided by probing more '
+              'slowly. Confirm with `CaptchaState` and `AttackType` in the WAF '
+              'logs for this client IP. Allow-listing the portal\'s egress address '
+              'on the application restores the audit.',
+            {'assets': _brief(challenged), 'selected': total,
+             'probed': len(records), 'skipped': skipped},
+            impact=(f'{len(records)} of {total} selected assets probed'
+                    if skipped else _of(challenged, records)),
         ))
 
     errored = [r for r in records if r.get('verdict') == VERDICT_ERROR]

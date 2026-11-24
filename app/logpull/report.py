@@ -37,6 +37,8 @@ mislead without containing a false sentence:
 from datetime import datetime, timezone
 
 from app.logpull.analysis import CATEGORY_ORIGIN, CATEGORY_ROBOTS, CATEGORY_WAAS
+from app.logpull.header_audit import (VERDICT_BLOCKED, VERDICT_CHALLENGED,
+                                      VERDICT_ERROR)
 
 #: Section order is the order a reader should act in, which is roughly the
 #: order of how cheaply each change can be made. WaaS settings are a console
@@ -230,6 +232,22 @@ def _rank(finding):
     )
 
 
+def _audit_yielded_nothing(header_audit):
+    """True when the audit ran but measured no asset it could draw from.
+
+    Distinct from "the audit was not run" and from "the audit errored": here
+    it completed, returned records, and every one of them is a challenge or a
+    failure. The verdicts are the test rather than the findings list, because
+    an audit can legitimately produce no findings on a healthy origin.
+    """
+    records = (header_audit or {}).get('assets') or []
+    if not records:
+        return False
+    return all(r.get('verdict') in (VERDICT_CHALLENGED, VERDICT_ERROR,
+                                    VERDICT_BLOCKED)
+               for r in records)
+
+
 def _missing(analysis, header_audit, robots, *, raw_deleted=False):
     """Analyses that have not been run, and what running them would add.
 
@@ -275,6 +293,24 @@ def _missing(analysis, header_audit, robots, *, raw_deleted=False):
             'why': 'The audit ran but failed, so nothing in this report '
                    'describes the origin\'s actual response headers.',
             'how': f'Error: {header_audit["error"]}',
+        })
+    elif _audit_yielded_nothing(header_audit):
+        # An audit that was challenged on its first probe leaves a card with
+        # no findings, which reads as "we checked and it was fine". It is the
+        # opposite: nothing was checked.
+        probed = header_audit.get('probed') or 0
+        selected = header_audit.get('requested') or probed
+        out.append({
+            'what': 'Live header audit',
+            'why': 'The audit was challenged by WaaS before it could measure '
+                   'anything, so no finding in this report describes the '
+                   'origin\'s cache headers or its conditional-request '
+                   'handling. That is an absence of evidence, not evidence '
+                   'that the headers are correct.',
+            'how': f'WaaS challenged the portal\'s client after {probed} of '
+                   f'{selected} selected assets. Allow-listing the portal\'s '
+                   f'egress address on this application lets the audit run; '
+                   f'until then this section stays empty.',
         })
     if not robots:
         out.append({
@@ -363,13 +399,22 @@ def _limits(meta, analysis, header_audit, robots):
                 f'{(header_audit or {}).get("requested", len(records))} '
                 f'requested). Each probe is three live requests to your '
                 f'origin, so the budget exists to keep the audit polite.')
-        challenged = [r for r in records if r.get('verdict') == 'challenged']
+        challenged = [r for r in records if r.get('verdict') == VERDICT_CHALLENGED]
         if challenged:
             out.append(
                 f'{len(challenged)} probe(s) were answered with a WaaS '
                 f'challenge page instead of the asset. Those responses '
                 f'describe the challenge, not the asset, and are excluded '
                 f'from the header conclusions rather than folded in.')
+        if (header_audit or {}).get('challenge_aborted'):
+            skipped = (header_audit or {}).get('skipped_after_challenge') or 0
+            out.append(
+                f'The audit stopped at the first challenge, leaving {skipped} '
+                f'of its selected assets unprobed. Every request after a '
+                f'challenge returns the same page, so continuing would have '
+                f'added load on the origin and no information. The header '
+                f'section of this report is therefore based on '
+                f'{len(records)} asset(s), not on a full sample.')
 
     if robots:
         if robots.get('current_text_source') == 'pasted':

@@ -786,6 +786,53 @@ class TestAudit:
         assert result['skipped_after_challenge'] == 0
         assert result['probed'] == 3
 
+    def test_the_finding_counts_selected_assets_not_probed_ones(self):
+        """"1 of 1 probed assets" for a run that covered one asset out of
+        sixteen reads as a complete audit that found nothing."""
+        session = FakeSession({}, {'Content-Type': 'text/html'},
+                              body=b'<html>captcha</html>')
+        result = audit([dict(TARGET, url=f'/a{i}.js') for i in range(16)],
+                       session=session, sleep=no_sleep)
+        finding = next(f for f in result['findings']
+                       if f['code'] == 'audit_challenged')
+        assert finding['impact'] == '1 of 16 selected assets probed'
+        assert '15 of the 16 selected assets were never probed' in finding['detail']
+
+    def test_an_audit_that_measured_nothing_says_so_in_the_title(self):
+        """No findings must not read as "we checked and it was fine"."""
+        session = FakeSession({}, {'Content-Type': 'text/html'},
+                              body=b'<html>captcha</html>')
+        result = audit([dict(TARGET, url=f'/a{i}.js') for i in range(16)],
+                       session=session, sleep=no_sleep)
+        finding = next(f for f in result['findings']
+                       if f['code'] == 'audit_challenged')
+        assert 'No usable header data' in finding['title']
+        assert 'prevented from looking' in finding['detail']
+
+    def test_the_finding_blames_bot_mitigation_not_the_origin(self):
+        """Measured on Perdue.com: the trigger is BotDB classification of the
+        portal's own client, which fires on the second request. Telling the
+        customer to pace their probes or fix their origin would be wrong."""
+        session = FakeSession({}, {'Content-Type': 'text/html'},
+                              body=b'<html>captcha</html>')
+        result = audit([TARGET], session=session, sleep=no_sleep)
+        detail = next(f for f in result['findings']
+                      if f['code'] == 'audit_challenged')['detail']
+        assert 'Bot Mitigation' in detail
+        assert 'not avoided by probing more slowly' in detail
+        assert 'Allow-listing' in detail
+
+    def test_a_partial_audit_still_reports_what_it_measured(self):
+        """A challenge after some usable probes is a different sentence from
+        a challenge before any."""
+        records = [{'host': 'h', 'url': '/a.js', 'verdict': VERDICT_OK},
+                   {'host': 'h', 'url': '/b.js', 'verdict': VERDICT_CHALLENGED}]
+        finding = next(f for f in build_findings(records, challenge_aborted=True,
+                                                 selected=10)
+                       if f['code'] == 'audit_challenged')
+        assert 'No usable header data' not in finding['title']
+        assert 'prevented from looking' not in finding['detail']
+
     def test_a_challenge_on_the_last_target_is_not_an_abort(self):
         """Nothing was skipped, so nothing should claim to have been."""
         session = FakeSession({}, {'Content-Type': 'text/html'},

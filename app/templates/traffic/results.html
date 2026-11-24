@@ -699,6 +699,18 @@
                  were skipped rather than left half-measured.') }}
         </p>
         {% endif %}
+        {% if header_audit.get('challenge_aborted') %}
+        <p class="text-muted small mt-2 mb-0">
+            {{ _('WaaS challenged the portal\'s client after %(probed)s of
+                 %(selected)s selected assets, so the remaining %(skipped)s were not
+                 probed — every request after a challenge returns the same page.
+                 This reflects bot mitigation on this portal\'s egress address, not
+                 the origin\'s cache configuration.',
+                 probed=header_audit.get('probed', 0),
+                 selected=header_audit.get('requested', 0),
+                 skipped=header_audit.get('skipped_after_challenge', 0)) }}
+        </p>
+        {% endif %}
         {% if header_audit.get('skipped_hosts') %}
         <p class="text-muted small mt-2 mb-0">
             {{ _('Skipped hosts (not publicly resolvable, so not probed): %(hosts)s',
