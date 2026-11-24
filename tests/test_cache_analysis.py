@@ -589,6 +589,26 @@ class FakeSession:
         return FakeResponse(status, {}, b'' if status == 304 else self.body)
 
 
+class ChallengeAfterSession(FakeSession):
+    """A session whose WAF trips part-way through the probe sequence."""
+
+    def __init__(self, plan, baseline_headers=None, *, challenge_at=None):
+        super().__init__(plan, baseline_headers)
+        self.challenge_at = challenge_at
+
+    def get(self, url, headers=None, **kwargs):
+        headers = headers or {}
+        inm = 'If-None-Match' in headers
+        ims = 'If-Modified-Since' in headers
+        key = ('both' if inm and ims else 'inm' if inm else 'ims' if ims
+               else 'baseline')
+        if key == self.challenge_at:
+            self.calls.append((key, url, headers))
+            return FakeResponse(200, {'Content-Type': 'text/html'},
+                                b'<html>captcha</html>')
+        return super().get(url, headers=headers, **kwargs)
+
+
 HEALTHY_HEADERS = {
     'Cache-Control': 'public, max-age=31536000',
     'ETag': '"abc"',
@@ -655,6 +675,32 @@ class TestProbeAsset:
         # The conditional probes are not even attempted on a challenge.
         assert [c[0] for c in session.calls] == ['baseline']
 
+    def test_a_challenge_that_starts_mid_sequence_is_still_caught(self):
+        """The baseline succeeds, the WAF trips, and the later probes answer
+        with a CAPTCHA at HTTP 200. Checking only the baseline let that
+        through as a validator result: pull #35 reported an asset as
+        'no conditional support' on the strength of a challenge page."""
+        session = ChallengeAfterSession({'inm': 200, 'ims': 304, 'both': 200},
+                                        BROKEN_ETAG_HEADERS, challenge_at='ims')
+        record = probe_asset(TARGET, session=session, sleep=no_sleep)
+        assert record['challenged'] is True
+        assert record['challenged_at'] == 'ims'
+        assert record['verdict'] == VERDICT_CHALLENGED
+
+    def test_probing_stops_at_the_challenge_rather_than_finishing_the_set(self):
+        session = ChallengeAfterSession({'inm': 200, 'ims': 304, 'both': 200},
+                                        BROKEN_ETAG_HEADERS, challenge_at='inm')
+        probe_asset(TARGET, session=session, sleep=no_sleep)
+        assert [c[0] for c in session.calls] == ['baseline', 'inm']
+
+    def test_an_uncontaminated_sequence_still_reaches_its_verdict(self):
+        """The guard must not fire on ordinary 304s and 200s."""
+        session = ChallengeAfterSession({'inm': 200, 'ims': 304, 'both': 200},
+                                        BROKEN_ETAG_HEADERS, challenge_at=None)
+        record = probe_asset(TARGET, session=session, sleep=no_sleep)
+        assert record['verdict'] == VERDICT_ETAG_SUPPRESSES
+        assert record.get('challenged') is False
+
     def test_the_status_and_size_of_every_probe_are_kept(self):
         session = FakeSession({'inm': 200, 'ims': 304, 'both': 200},
                               BROKEN_ETAG_HEADERS)
@@ -717,6 +763,36 @@ class TestAudit:
         result = audit([], sleep=no_sleep)
         assert result['probed'] == 0
         assert result['findings'] == []
+
+    def test_the_audit_stops_once_the_client_is_challenged(self):
+        """Every probe after the first challenge answers with the same page:
+        no information, more load on the customer's origin, and more evidence
+        for whatever tripped the WAF. Pull #35 spent 13 of 18 probes this way
+        and then handed the challenge state to the robots.txt fetch."""
+        session = FakeSession({}, {'Content-Type': 'text/html'},
+                              body=b'<html>captcha</html>')
+        result = audit([dict(TARGET, url=f'/a{i}.js') for i in range(10)],
+                       session=session, sleep=no_sleep)
+        assert result['probed'] == 1
+        assert result['challenge_aborted'] is True
+        assert result['skipped_after_challenge'] == 9
+
+    def test_a_clean_run_is_not_reported_as_aborted(self):
+        session = FakeSession({'inm': 304, 'ims': 304, 'both': 304},
+                              HEALTHY_HEADERS)
+        result = audit([dict(TARGET, url=f'/a{i}.js') for i in range(3)],
+                       session=session, sleep=no_sleep)
+        assert result['challenge_aborted'] is False
+        assert result['skipped_after_challenge'] == 0
+        assert result['probed'] == 3
+
+    def test_a_challenge_on_the_last_target_is_not_an_abort(self):
+        """Nothing was skipped, so nothing should claim to have been."""
+        session = FakeSession({}, {'Content-Type': 'text/html'},
+                              body=b'<html>captcha</html>')
+        result = audit([TARGET], session=session, sleep=no_sleep)
+        assert result['challenge_aborted'] is False
+        assert result['skipped_after_challenge'] == 0
 
 
 class TestAuditFindings:

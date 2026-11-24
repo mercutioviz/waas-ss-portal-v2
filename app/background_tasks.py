@@ -546,6 +546,38 @@ def _run_followups(app, pull, emit):
 
     report = pull.report or {}
 
+    # Order matters, and it is the opposite of the obvious one.
+    #
+    # The header audit sends a Chrome User-Agent (it wants the headers a
+    # browser would receive). WaaS Bot Mitigation fingerprints the client,
+    # fails to match it to anything in BotDB, and files it under
+    # `Uncategorized:Unclassified` — a blocked category on some apps, whose
+    # follow-up action is CHALLENGE WITH CAPTCHA. Once that fires, every
+    # later request from this IP gets a challenge page at HTTP 200.
+    #
+    # Measured on Perdue.com, twice, eleven days apart and byte-identical:
+    # the baseline probe passes, the *second* request to the same URL is
+    # DENYed (`WEB_SCRAPING_BLOCKED_CATEGORY`, OAT-011 Scraping), and the
+    # third gets the CAPTCHA. It is not a rate or burst effect — two
+    # requests is not a burst — so pacing the probes would not avoid it.
+    #
+    # The robots fetch uses an honest `WaaS-Portal/2.0` UA, which is not in
+    # a blocked category and sails through. It is also the request whose
+    # result is easiest to misread, because a challenge page parses as a
+    # valid robots.txt with no rules. So it goes first, before anything can
+    # put this IP into a challenge state. Pull #35 ran them the other way
+    # round and reported a customer's 56-rule file as blocking nothing.
+    try:
+        pull.phase = LogPull.PHASE_PROPOSING
+        db.session.commit()
+        emit(pull.to_dict())
+        # No pasted text: there is no user present to paste any. The fragment
+        # records that, and the results page says so.
+        report['robots'] = _robots_proposal_for(app, pull, auto=True)
+    except Exception:  # noqa: BLE001 — a probe must never cost a collection
+        logger.error(f'pull {pull.id} auto robots proposal failed: '
+                     f'{traceback.format_exc()}')
+
     try:
         if analysis.get('audit_targets'):
             pull.phase = LogPull.PHASE_PROBING
@@ -555,19 +587,8 @@ def _run_followups(app, pull, emit):
         else:
             logger.info('pull %s: no audit targets, skipping header audit',
                         pull.id)
-    except Exception:  # noqa: BLE001 — a probe must never cost a collection
+    except Exception:  # noqa: BLE001 — same rule as the proposal
         logger.error(f'pull {pull.id} auto header audit failed: '
-                     f'{traceback.format_exc()}')
-
-    try:
-        pull.phase = LogPull.PHASE_PROPOSING
-        db.session.commit()
-        emit(pull.to_dict())
-        # No pasted text: there is no user present to paste any. The fragment
-        # records that, and the results page says so.
-        report['robots'] = _robots_proposal_for(app, pull, auto=True)
-    except Exception:  # noqa: BLE001 — same rule as the audit
-        logger.error(f'pull {pull.id} auto robots proposal failed: '
                      f'{traceback.format_exc()}')
 
     try:

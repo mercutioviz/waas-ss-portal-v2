@@ -378,12 +378,22 @@ def _limits(meta, analysis, header_audit, robots):
                 'That is better evidence than a live fetch, which passes '
                 'through WaaS and can be rewritten or answered with a '
                 'challenge page.')
+        elif robots.get('fetch_challenged'):
+            out.append(
+                'The fetch for /robots.txt was answered with a WaaS challenge '
+                'page, so there is no baseline: no "currently blocked" or '
+                '"net reduction" figure is given, and the proposed file does '
+                'not carry the existing rules forward. It must be merged into '
+                'the current file, not deployed over it. The challenge '
+                'reflects the portal\'s own IP reputation at that moment, not '
+                'the customer\'s file — check CaptchaState in the WAF logs '
+                'before concluding anything about the file itself.')
         elif robots.get('fetch_error'):
             out.append(
                 f'The current robots.txt could not be fetched '
-                f'({robots["fetch_error"]}), so the before/after comparison '
-                f'uses an empty baseline and understates what the existing '
-                f'file does.')
+                f'({robots["fetch_error"]}), so there is no baseline: the '
+                f'before/after comparison is omitted and the proposed file '
+                f'does not carry the existing rules forward.')
         elif (robots.get('served') or {}).get('served_as_html'):
             out.append(
                 'The fetch for /robots.txt returned an HTML body, which parses '

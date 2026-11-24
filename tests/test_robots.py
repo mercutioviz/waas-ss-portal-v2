@@ -41,6 +41,8 @@ from app.logpull.robots import (
     build_findings,
     build_report,
     describe_served,
+    fetch_robots,
+    looks_like_challenge,
     propose,
     render_file,
     request_path,
@@ -870,6 +872,207 @@ class TestBuildReport:
         assert seen and seen[-1] >= len(self.corpus())
 
 
+# --- the challenged fetch ---------------------------------------------------
+
+#: The body WaaS actually returned for /robots.txt on log pull #35, trimmed.
+#: Note the HTTP 200 and the absence of anything a robots parser objects to:
+#: it parses cleanly to zero rules, which is why it has to be caught here
+#: rather than downstream.
+CAPTCHA_BODY = (
+    '\r\n<html><body style="font-family:times;color:white;font-size:15px;" '
+    'bgcolor="#405F8D"><title>Validation request</title>'
+    '<h3 align="center">User validation required to continue..</h3><hr>'
+    'Please type the text you see in the image into the text box and submit'
+    '<p><img src = "/captcha.gif"></p><form name="input" '
+    'action="/captcha_resp" method="POST">'
+    '<input type="text" name="captcha_resp_txt" /></form></body></html>'
+    '<em>Validation needed due to the detection of invalid input from this '
+    'client IP address, error code : <b>338</b></em>'
+)
+
+REAL_FILE = ('# robots.txt\nUser-agent: *\nDisallow: /admin/\n'
+             'Disallow: /user/login\n')
+
+
+class FakeResponse:
+    def __init__(self, body, status=200, content_type='text/plain'):
+        self.status_code = status
+        self.headers = {'Content-Type': content_type}
+        self._body = body.encode('utf-8')
+
+    @property
+    def raw(self):
+        return self
+
+    def read(self, n, decode_content=True):
+        return self._body[:n]
+
+    def close(self):
+        pass
+
+
+class FakeSession:
+    def __init__(self, response):
+        self._response = response
+        self.calls = []
+
+    def get(self, url, **kwargs):
+        self.calls.append(url)
+        return self._response
+
+
+class TestChallengeDetection:
+    def test_the_waas_captcha_page_is_recognised(self):
+        assert looks_like_challenge(CAPTCHA_BODY) is True
+
+    def test_it_is_recognised_without_help_from_the_content_type(self):
+        """WaaS has served the challenge as text/html and as text/plain. The
+        markers in the body are the reliable signal; the header is a bonus."""
+        assert looks_like_challenge(CAPTCHA_BODY, 'text/plain') is True
+
+    def test_an_html_content_type_alone_is_enough(self):
+        """/robots.txt is text/plain by definition, so HTML is already wrong
+        even when the body carries no CAPTCHA markers."""
+        assert looks_like_challenge('<p>maintenance</p>', 'text/html') is True
+
+    def test_a_real_robots_file_is_not_a_challenge(self):
+        assert looks_like_challenge(REAL_FILE, 'text/plain') is False
+
+    def test_a_file_mentioning_captcha_in_a_path_is_not_a_challenge(self):
+        """`Disallow: /captcha_resp` is a rule, not a challenge page. The
+        marker test must not fire on a file that merely names the path."""
+        assert looks_like_challenge(
+            'User-agent: *\nDisallow: /captcha-settings\n', 'text/plain') is False
+
+
+class TestFetchRobots:
+    def test_a_challenge_is_refused_rather_than_returned_as_the_file(self):
+        """The whole defect in one assertion. A challenge comes back at HTTP
+        200 and would otherwise become the baseline, reported as a customer
+        file that blocks nothing."""
+        session = FakeSession(FakeResponse(CAPTCHA_BODY,
+                                           content_type='text/html'))
+        result = fetch_robots(HOST, session=session)
+        assert result['text'] is None
+        assert result['challenge'] is True
+        assert result['status'] == 200
+        assert 'challenged' in result['error']
+
+    def test_the_challenge_body_is_kept_as_evidence(self):
+        """So the user can see what came back — including the WaaS error
+        code — instead of being told only that something went wrong."""
+        session = FakeSession(FakeResponse(CAPTCHA_BODY,
+                                           content_type='text/html'))
+        assert '338' in fetch_robots(HOST, session=session)['body']
+
+    def test_a_real_file_still_comes_back(self):
+        session = FakeSession(FakeResponse(REAL_FILE))
+        result = fetch_robots(HOST, session=session)
+        assert result['error'] is None
+        assert result['text'] == REAL_FILE
+        assert result.get('challenge') is None
+
+    def test_a_non_200_is_still_an_error_with_no_text(self):
+        session = FakeSession(FakeResponse('nope', status=403))
+        result = fetch_robots(HOST, session=session)
+        assert result['text'] is None
+        assert result['error'] == 'HTTP 403'
+
+
+class TestNoBaseline:
+    """What a report must look like when the current file could not be read.
+
+    The failure this guards against is specific: pull #35 published
+    "the current robots.txt blocks almost nothing" about a file carrying 56
+    working rules, and offered a replacement file that silently omitted all
+    of them.
+    """
+
+    def corpus(self):
+        return (varied(600, '/search-results')
+                + bulk(6000, URL='/home', UserAgent=CHROME)
+                + bulk(400, URL='/home', UserAgent=GOOGLEBOT))
+
+    def challenged(self, host, **kwargs):
+        return {'error': 'challenged — WaaS answered with a challenge page, '
+                         'not the file',
+                'challenge': True, 'text': None, 'status': 200,
+                'content_type': 'text/html', 'body': CAPTCHA_BODY}
+
+    def report(self):
+        return build_report(FakeStore(self.corpus()), fetcher=self.challenged)
+
+    def test_the_baseline_is_recorded_as_unknown(self):
+        baseline = self.report()['baseline']
+        assert baseline['known'] is False
+        assert baseline['challenged'] is True
+
+    def test_the_current_figures_are_blanked_not_zeroed(self):
+        """Zero and unknown are different claims. Replaying against '' makes
+        them look identical, so the zeros are removed rather than published."""
+        measurement = self.report()['measurement']
+        assert measurement['baseline_known'] is False
+        assert measurement['current'] is None
+        assert measurement['net'] is None
+        assert measurement['group_gap'] is None
+
+    def test_the_file_is_still_measured_against_itself(self):
+        """What the proposal blocks needs no baseline, so it survives."""
+        assert self.report()['measurement']['proposed']['requests'] > 0
+
+    def test_the_customers_file_is_not_accused_of_being_broken(self):
+        codes = {f['code'] for f in self.report()['findings']}
+        assert 'robots_current_ineffective' not in codes
+        assert 'robots_measured_reduction' not in codes
+
+    def test_the_missing_baseline_is_the_finding(self):
+        codes = findings_by_code(self.report())
+        assert 'robots_no_baseline' in codes
+        finding = codes['robots_no_baseline']
+        assert finding['severity'] == 'warning'
+        assert 'CaptchaState' in finding['detail']
+
+    def test_coverage_is_reported_as_a_total_not_a_reduction(self):
+        codes = findings_by_code(self.report())
+        assert 'robots_proposed_coverage' in codes
+        assert 'not a reduction' in codes['robots_proposed_coverage']['detail']
+
+    def test_the_rendered_file_warns_that_it_is_incomplete(self):
+        """This warning has to be in the bytes, not in the web page. The file
+        gets downloaded, mailed around and deployed by someone who never saw
+        the portal."""
+        text = self.report()['file']
+        assert 'NOT A COMPLETE FILE' in text
+        assert 'REMOVE your current rules' in text
+        # The warning names both figures in prose; what must not appear is
+        # either of them with a number beside it.
+        assert '#   net reduction:' not in text
+        assert '#   blocked by the CURRENT file: 0' not in text
+        assert 'not measured -- see the warning above' in text
+
+    def test_a_challenge_is_not_reported_as_the_customers_html_robots_file(self):
+        codes = {f['code'] for f in self.report()['findings']}
+        assert 'robots_served_as_html' not in codes
+
+    def test_a_pasted_html_page_still_gets_its_own_finding(self):
+        """The other way this goes wrong: somebody copies a challenge page out
+        of a browser and pastes it in. Then the fix really is theirs."""
+        report = build_report(FakeStore(self.corpus()), fetcher=None,
+                              current_text=CAPTCHA_BODY)
+        codes = findings_by_code(report)
+        assert 'robots_served_as_html' in codes
+        assert 'robots_no_baseline' not in codes
+
+    def test_a_readable_file_is_unaffected(self):
+        report = build_report(FakeStore(self.corpus()), fetcher=None,
+                              current_text=REAL_FILE)
+        assert report['baseline']['known'] is True
+        assert report['measurement']['current'] is not None
+        assert report['measurement']['net'] is not None
+        assert 'NOT A COMPLETE FILE' not in report['file']
+        assert 'Disallow: /admin/' in report['file']
+
+
 # --- the page --------------------------------------------------------------
 
 
@@ -983,6 +1186,29 @@ class TestResultsPage:
         assert '24.9%' in body          # proposed share
         assert '/search-results' in body
         assert 'bingbot' in body
+
+    def test_a_challenged_baseline_renders_as_unknown_not_as_zero(
+            self, logged_in_client, db, user, account, tmp_path):
+        """The tiles must not print 0.0% for a file nobody managed to read,
+        and the page must say the proposal is missing the existing rules."""
+        pull = make_complete_pull(db, user, account)
+        pull.result = {'analysis': analysis_for(tmp_path, pull.id, bulk(20))}
+        measurement = dict(SAMPLE_REPORT['measurement'],
+                           current=None, net=None, group_gap=None,
+                           baseline_known=False)
+        pull.report = {'robots': dict(
+            SAMPLE_REPORT, measurement=measurement, fetch_challenged=True,
+            auto_generated=True,
+            baseline={'known': False, 'challenged': True,
+                      'error': 'challenged — …', 'source': None})}
+        db.session.commit()
+        body = logged_in_client.get(
+            f'/traffic/{pull.id}/results').get_data(as_text=True)
+        assert 'not measured' in body
+        assert 'does not carry your existing' in body
+        assert '0.0%' not in body
+        # The auto-generated notice claims a comparison was made. It wasn't.
+        assert 'Paste the' not in body or 'no baseline' in body.lower()
 
     def test_review_rules_are_shown_apart_from_active_ones(
             self, logged_in_client, db, user, account, tmp_path):

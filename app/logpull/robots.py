@@ -708,22 +708,68 @@ def _carry_over(current):
     return out
 
 
-def _measured_header(host, measurement, scale_note, review_count=0):
+def _no_baseline_block(baseline):
+    """The warning that has to outlive the portal session.
+
+    When the current file could not be read, two things are true at once and
+    only one of them is obvious: the before/after figures are missing, and
+    `_carry_over` had nothing to carry, so every rule the customer already
+    has is absent from this file. Someone who downloads it and deploys it as
+    written would silently revoke their own policy. That cannot be a tooltip
+    in a web page — it has to be in the bytes.
+    """
+    reason = baseline.get('error') or 'the fetch did not return the file'
+    if baseline.get('challenged'):
+        reason = ('WaaS answered the portal with a CAPTCHA challenge page '
+                  'instead of the file')
+    return [
+        '# !! WARNING -- THIS IS NOT A COMPLETE FILE ------------------------',
+        '#',
+        f'# Your current robots.txt could not be read: {reason}.',
+        '#',
+        '# Consequences, both of which matter:',
+        '#',
+        '#   1. The rules your existing file already carries are NOT below.',
+        '#      Nothing was dropped on purpose -- there was nothing to read.',
+        '#      Deploying this as written would REMOVE your current rules.',
+        '#      Merge it into your existing file by hand.',
+        '#',
+        '#   2. There are no "currently blocked" or "net reduction" figures,',
+        '#      because there was no baseline to compare against. The one',
+        '#      figure below is what THIS file blocks, measured.',
+        '#',
+        '# A challenge usually reflects the portal\'s own IP reputation at',
+        '# that moment, not a problem with your file and not something',
+        '# crawlers are seeing. Paste your real robots.txt into the portal',
+        '# and regenerate to get the full comparison.',
+        '#',
+        '# -----------------------------------------------------------------',
+        '#',
+    ]
+
+
+def _measured_header(host, measurement, scale_note, review_count=0,
+                     baseline=None):
     m = measurement or {}
     current = m.get('current') or {}
     proposed = m.get('proposed') or {}
     with_review = m.get('with_review') or {}
     net = m.get('net') or {}
     ceiling = m.get('ceiling') or {}
+    known = (baseline or {}).get('known', True)
     lines = [
         f'# robots.txt for https://{host}/  -- SUGGESTED REVISION',
         '#',
+    ]
+    if not known:
+        lines += _no_baseline_block(baseline or {})
+    lines += [
         '# Every number below was MEASURED by replaying this exact file',
         f'# against collected WaaS access logs{scale_note}, using a',
         '# Google-spec robots matcher. They are not estimates.',
         '#',
     ]
-    if m:
+    if m and known:
         lines += [
             f'#   crawler requests to {host}: {m.get("crawler_requests", 0):,} sampled',
             f'#   blocked by the CURRENT file: {current.get("requests", 0):,} '
@@ -733,6 +779,15 @@ def _measured_header(host, measurement, scale_note, review_count=0):
             f'{_pct(proposed.get("byte_share") or 0)} of bytes)',
             f'#   net reduction:               {net.get("requests", 0):,} requests, '
             f'{(net.get("bytes") or 0) / 1e9:.2f} GB (sampled)',
+            '#',
+        ]
+    elif m:
+        lines += [
+            f'#   crawler requests to {host}: {m.get("crawler_requests", 0):,} sampled',
+            f'#   blocked by THIS file:        {proposed.get("requests", 0):,} '
+            f'({_pct(proposed.get("request_share") or 0)} of requests, '
+            f'{_pct(proposed.get("byte_share") or 0)} of bytes)',
+            '#   blocked by the CURRENT file: not measured -- see the warning above',
             '#',
         ]
     if review_count and with_review:
@@ -766,7 +821,7 @@ def _measured_header(host, measurement, scale_note, review_count=0):
 
 
 def render_file(proposal, *, current=None, measurement=None, scale_note='',
-                crawl_delay=None, enable_review=False):
+                crawl_delay=None, enable_review=False, baseline=None):
     """The downloadable file. `measurement` may be None on a first render.
 
     Rendering and measuring are separate on purpose: the file is rendered,
@@ -781,7 +836,7 @@ def render_file(proposal, *, current=None, measurement=None, scale_note='',
     """
     host = proposal['host']
     lines = _measured_header(host, measurement, scale_note,
-                             proposal.get('review_count', 0))
+                             proposal.get('review_count', 0), baseline)
     lines += ['', 'User-agent: *', 'Allow: /']
     if crawl_delay:
         lines.append(f'Crawl-delay: {int(crawl_delay)}')
@@ -1002,6 +1057,10 @@ def build_findings(report):
     current = measurement.get('current') or {}
     ceiling = measurement.get('ceiling') or {}
     host = report.get('host')
+    baseline = report.get('baseline') or {}
+    # Absent on reports built before `baseline` existed; those all had a
+    # baseline of some kind, so defaulting to True preserves their reading.
+    baseline_known = baseline.get('known', True)
 
     if not proposal.get('rules'):
         return [_finding(
@@ -1014,6 +1073,48 @@ def build_findings(report):
             'the right one.',
             {'host': host},
             impact='no rule qualified')]
+
+    if not baseline_known:
+        proposed = measurement.get('proposed') or {}
+        reason = baseline.get('error') or 'the fetch did not return the file'
+        challenged = baseline.get('challenged')
+        out.append(_finding(
+            'robots_no_baseline', 'warning',
+            'Your current robots.txt could not be read — this is not a before/after',
+            (f'The portal could not obtain the file {host} currently serves: '
+             f'{reason}. '
+             + ('A CAPTCHA page comes back at HTTP 200 with an HTML body, and '
+                'the robots spec says to parse a 200 body as the file — which '
+                'yields no rules at all, i.e. allow-all. Treating that as the '
+                'baseline would report your working file as broken, so it is '
+                'refused instead. The challenge almost certainly reflects this '
+                'portal\'s own IP reputation at that moment rather than '
+                'anything crawlers see: check `CaptchaState` in the WAF logs '
+                'for /robots.txt to confirm. '
+                if challenged else '')
+             + 'Two things follow. No "currently blocked" or "net reduction" '
+               'figure is reported, because nothing was compared. And the '
+               'proposed file does not carry your existing rules forward — '
+               'there were none to read — so it must be merged into your '
+               'current file rather than deployed over it. Paste the real '
+               'file into the portal and regenerate for the full comparison.'),
+            {'host': host, 'baseline': baseline,
+             'served': report.get('served') or {}},
+            impact='no before/after; existing rules not carried over'))
+        if (proposed.get('requests') or 0) >= MIN_FINDING_REQUESTS:
+            out.append(_finding(
+                'robots_proposed_coverage', 'info',
+                f'Proposed robots.txt would stop {proposed["requests"]:,} sampled requests',
+                f'Replayed against the collected rows for {host}, the proposed '
+                f'file blocks {proposed["requests"]:,} crawler requests '
+                f'({_pct(proposed.get("request_share") or 0)} of crawler '
+                f'requests, {_pct(proposed.get("byte_share") or 0)} of crawler '
+                f'bytes). This is a total, not a reduction: without a baseline '
+                f'there is no way to say how much of it your current file '
+                f'already achieves.',
+                {'host': host, 'proposed': proposed},
+                impact=f'{proposed["requests"]:,} sampled requests blocked by '
+                       f'the proposed file'))
 
     if net.get('requests', 0) >= MIN_FINDING_REQUESTS:
         out.append(_finding(
@@ -1051,7 +1152,11 @@ def build_findings(report):
             impact=f'{extra:,} further sampled requests if all are enabled'))
 
     crawler_requests = measurement.get('crawler_requests') or 0
-    if crawler_requests and (current.get('request_share') or 0) < DEAD_RULE_SHARE \
+    # `baseline_known` is belt-and-braces alongside `current_text`: this
+    # finding accuses the customer's file of not working, so it must never
+    # fire on a file the portal never managed to read.
+    if crawler_requests and baseline_known \
+            and (current.get('request_share') or 0) < DEAD_RULE_SHARE \
             and current.get('requests', 0) >= 0 and report.get('current_text'):
         out.append(_finding(
             'robots_current_ineffective', 'warning',
@@ -1083,18 +1188,22 @@ def build_findings(report):
 
     # `served` is present-but-None whenever nothing was fetched — which is the
     # normal path, because a pasted file short-circuits the fetch entirely.
-    if (report.get('served') or {}).get('served_as_html'):
+    #
+    # A *fetched* challenge page no longer reaches this point: `fetch_robots`
+    # refuses it and `robots_no_baseline` reports it above. What is left is
+    # the case where someone pasted an HTML page as their robots.txt, which
+    # needs a different sentence — the fix is theirs, not the portal's.
+    if baseline_known and (report.get('served') or {}).get('served_as_html'):
         out.append(_finding(
             'robots_served_as_html', 'warning',
-            '/robots.txt came back as an HTML page',
-            'The fetch returned HTML rather than a robots file. A WaaS CAPTCHA '
-            'challenge is served at HTTP 200 with an HTML body, and the robots '
-            'spec says to parse a 200 body as the file — which yields no rules '
-            'at all, i.e. allow-all. This may only be happening to the portal\'s '
-            'own IP rather than to crawlers: check `CaptchaState` in the WAF '
-            'logs for `/robots.txt` before concluding the file is broken. The '
-            'before/after numbers here were measured against an empty rule set '
-            'and understate what the current file does.',
+            'The supplied robots.txt is an HTML page',
+            'The file used as the baseline is HTML, not a robots file — most '
+            'often a CAPTCHA or error page captured by whoever copied it. The '
+            'robots spec says to parse a 200 body as the file, which yields no '
+            'rules at all, i.e. allow-all, so every "currently blocked" figure '
+            'here is measured against an empty rule set and understates what '
+            'the real file does. Re-copy /robots.txt from a browser session '
+            'that was not challenged and regenerate.',
             {'host': host, **(report.get('served') or {})},
             impact='current-file figures understated'))
 
@@ -1118,6 +1227,37 @@ def build_findings(report):
 FETCH_TIMEOUT = 15.0
 MAX_ROBOTS_BYTES = 512 * 1024
 
+#: How much of a challenge body to keep as evidence. Enough to show the user
+#: what came back and to carry the WaaS error code, not enough to matter.
+MAX_CHALLENGE_SAMPLE = 2_048
+
+#: Resources hardcoded into every WaaS challenge page (see the response-pages
+#: notes in CLAUDE.md). Far more specific than "the body looks like HTML".
+CHALLENGE_MARKERS = ('captcha.gif', '/captcha_resp', 'captcha_resp_txt')
+
+
+def looks_like_challenge(text, content_type=None):
+    """True when the bytes are a challenge page rather than a robots file.
+
+    `/robots.txt` is `text/plain` by definition, so HTML here is already wrong;
+    the CAPTCHA markers only say which canned page it was.
+
+    This check is the whole reason the function exists. The robots spec says
+    to parse a 200 body as the file, and a challenge page parses to *zero
+    rules* — which is indistinguishable, downstream, from a file that
+    deliberately allows everything. A real pull reported "the current
+    robots.txt blocks almost nothing" about a customer whose file carried 56
+    working rules, because the portal's own IP had been challenged seconds
+    earlier by its own header-audit probes.
+    """
+    body = text or ''
+    head = body[:4096].lower()
+    if any(marker in head for marker in CHALLENGE_MARKERS):
+        return True
+    if content_type and 'html' in content_type.lower():
+        return True
+    return head.lstrip().startswith(('<!doctype', '<html', '<head'))
+
 
 def fetch_robots(host, *, session=None, timeout=FETCH_TIMEOUT,
                  check_host=None):
@@ -1130,6 +1270,12 @@ def fetch_robots(host, *, session=None, timeout=FETCH_TIMEOUT,
     What comes back is the file *as WaaS serves it*, which is not the file the
     origin serves — see `describe_served`. It is still the right thing to
     measure, because it is what a crawler receives.
+
+    A challenge page is **not** a fetch. It comes back at HTTP 200 and would
+    otherwise become the baseline, so it is returned as an error with the body
+    kept for evidence and `text` left None. Everything downstream keys off
+    `text`, which is what makes a missing baseline stay missing instead of
+    silently becoming an empty one.
     """
     import requests
 
@@ -1153,8 +1299,18 @@ def fetch_robots(host, *, session=None, timeout=FETCH_TIMEOUT,
     if status != 200:
         return {'error': f'HTTP {status}', 'text': None, 'status': status,
                 'content_type': content_type}
+    text = body.decode('utf-8', 'replace')
+    if looks_like_challenge(text, content_type):
+        logger.warning('robots fetch for %s was challenged, not served', host)
+        return {
+            'error': 'challenged — WaaS answered with a challenge page, not '
+                     'the file',
+            'challenge': True, 'text': None, 'status': status,
+            'content_type': content_type,
+            'body': text[:MAX_CHALLENGE_SAMPLE],
+        }
     return {'error': None, 'status': status, 'content_type': content_type,
-            'text': body.decode('utf-8', 'replace')}
+            'text': text}
 
 
 # --- orchestration ---------------------------------------------------------
@@ -1233,7 +1389,23 @@ def build_report(store, summary=None, *, dates=None, scale=None, host=None,
         served = describe_served(
             current_text,
             content_type=(fetched or {}).get('content_type'))
+    elif (fetched or {}).get('challenge'):
+        # Describe the challenge page so the evidence is on the record, but
+        # never let it stand in for the customer's file.
+        served = describe_served(fetched.get('body'),
+                                 content_type=fetched.get('content_type'))
     current = Robots(current_text) if current_text else None
+
+    # "No baseline" and "a baseline with no rules" produce identical
+    # measurements and mean opposite things. Only this flag separates them,
+    # so every consumer of the before/after figures reads it first.
+    baseline = {
+        'known': current_text is not None,
+        'source': text_source,
+        'challenged': bool((fetched or {}).get('challenge')),
+        'error': (fetched or {}).get('error'),
+        'status': (fetched or {}).get('status'),
+    }
 
     scale_note = ''
     if (summary.get('rows_sampled') or 0) and scale and scale > 1.01:
@@ -1243,17 +1415,27 @@ def build_report(store, summary=None, *, dates=None, scale=None, host=None,
     # Render first, measure the rendered bytes, then render again with the
     # numbers. Measuring a draft and shipping a later one is exactly the
     # mistake this ordering exists to make impossible.
-    draft = render_file(proposal, current=current, scale_note=scale_note)
+    draft = render_file(proposal, current=current, scale_note=scale_note,
+                        baseline=baseline)
     review_draft = None
     if proposal.get('review_count'):
         review_draft = render_file(proposal, current=current,
-                                   scale_note=scale_note, enable_review=True)
+                                   scale_note=scale_note, baseline=baseline,
+                                   enable_review=True)
     replay = Replay(host, current_text or '', draft, review_draft)
     _stream(store, replay, dates=dates, yield_every=yield_every,
             on_progress=on_progress, should_cancel=should_cancel, offset=rows)
     measurement = replay.result(scale=scale)
+    measurement['baseline_known'] = baseline['known']
+    if not baseline['known']:
+        # Replaying against '' produces zeros that look like measurements.
+        # They are not: nothing was compared. Blank them so a reader — or a
+        # template — cannot mistake "unknown" for "blocks nothing".
+        measurement['current'] = None
+        measurement['net'] = None
+        measurement['group_gap'] = None
     final = render_file(proposal, current=current, measurement=measurement,
-                        scale_note=scale_note)
+                        scale_note=scale_note, baseline=baseline)
 
     report = {
         'host': host,
@@ -1264,7 +1446,9 @@ def build_report(store, summary=None, *, dates=None, scale=None, host=None,
         'proposal': proposal,
         'measurement': measurement,
         'served': served,
+        'baseline': baseline,
         'fetch_error': (fetched or {}).get('error'),
+        'fetch_challenged': baseline['challenged'],
         'current_text': current_text,
         'current_text_source': text_source,
         'file': final,

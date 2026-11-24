@@ -472,11 +472,25 @@ class TestGeneratedLimits:
                            robots=robots(current_text_source='pasted'))
         assert any('file you supplied' in limit for limit in doc['limits'])
 
-    def test_a_failed_robots_fetch_says_the_baseline_is_empty(self):
+    def test_a_failed_robots_fetch_says_there_is_no_baseline(self):
+        """Not "an empty baseline" — that phrasing invited the reader to treat
+        the zero as a measurement. There is no comparison at all, and the
+        proposed file is missing the customer's existing rules."""
         doc = report.build(META, analysis=analysis(),
                            robots=robots(fetch_error='403 Forbidden'))
         entry = next(limit for limit in doc['limits'] if '403 Forbidden' in limit)
-        assert 'understates' in entry
+        assert 'no baseline' in entry
+        assert 'does not carry the existing rules forward' in entry
+
+    def test_a_challenged_robots_fetch_points_at_the_portal_not_the_file(self):
+        """Telling a customer their robots.txt is broken when the portal was
+        simply CAPTCHA'd burns credibility. Pull #35 did exactly that."""
+        doc = report.build(META, analysis=analysis(),
+                           robots=robots(fetch_challenged=True,
+                                         fetch_error='challenged — …'))
+        entry = next(limit for limit in doc['limits'] if 'challenge page' in limit)
+        assert 'CaptchaState' in entry
+        assert 'merged into the current file' in entry
 
     def test_robots_served_as_html_points_at_the_captcha_before_the_file(self):
         """The file is usually fine; the fetch was challenged. Telling a

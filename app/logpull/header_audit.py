@@ -268,6 +268,17 @@ def probe_asset(target, *, session=None, timeout=PROBE_TIMEOUT, sleep=time.sleep
             record['probes'].append(probe.as_dict())
             record[f'{label}_status'] = probe.status
             record[f'{label}_bytes'] = probe.bytes
+            # A challenge can start part-way through the sequence — the
+            # baseline succeeds, the WAF trips, and the remaining probes
+            # answer with a CAPTCHA at HTTP 200. Checking only the baseline
+            # let that through as a validator result: a real pull reported
+            # "no conditional support" for an asset whose `both` probe had
+            # returned a 1,021-byte challenge page.
+            if _looks_like_challenge(probe.status, probe.bytes,
+                                     probe.headers.get('Content-Type'), url):
+                record['challenged'] = True
+                record['challenged_at'] = label
+                break
 
     record['verdict'] = _classify(record)
     return record
@@ -283,10 +294,12 @@ def audit(targets, *, session=None, timeout=PROBE_TIMEOUT, sleep=time.sleep,
     buy is a burst in someone else's access log.
     """
     started = clock()
+    planned = list(targets)[:max_targets]
     records = []
     budget_exceeded = False
+    challenge_aborted = False
 
-    for target in list(targets)[:max_targets]:
+    for index, target in enumerate(planned):
         if clock() - started > budget_seconds:
             budget_exceeded = True
             break
@@ -300,6 +313,18 @@ def audit(targets, *, session=None, timeout=PROBE_TIMEOUT, sleep=time.sleep,
                 'host': target.get('host'), 'url': target.get('url'),
                 'error': str(e)[:160], 'verdict': VERDICT_ERROR, 'probes': [],
             })
+        # Once WaaS is challenging this client, every further probe answers
+        # with the same challenge page: no information, more load on the
+        # customer's origin, and more evidence for whatever tripped the WAF.
+        # One real pull spent 13 of its 18 probes this way and then handed
+        # the challenge state to the robots.txt fetch that ran next.
+        if records[-1].get('challenged'):
+            challenge_aborted = index + 1 < len(planned)
+            logger.warning(
+                'header audit challenged at %s%s; stopping with %d of %d '
+                'targets probed', target.get('host'), target.get('url'),
+                index + 1, len(planned))
+            break
         sleep(INTER_PROBE_SLEEP)
 
     verdicts = {}
@@ -311,6 +336,9 @@ def audit(targets, *, session=None, timeout=PROBE_TIMEOUT, sleep=time.sleep,
         'probed': len(records),
         'requested': len(list(targets)),
         'budget_exceeded': budget_exceeded,
+        'challenge_aborted': challenge_aborted,
+        'skipped_after_challenge': (len(planned) - len(records)
+                                    if challenge_aborted else 0),
         'verdicts': verdicts,
         'assets': records,
     }
@@ -441,12 +469,18 @@ def build_findings(records):
     challenged = [r for r in records if r.get('verdict') == VERDICT_CHALLENGED]
     if challenged:
         findings.append(_finding(
-            'audit_challenged', 'info', 'waas_config',
-            'Some probes were answered with a challenge page',
+            'audit_challenged', 'warning', 'waas_config',
+            'Probing was challenged, and the audit stopped there',
             f'{len(challenged)} probes received an HTML body in place of the asset, '
             'which means WaaS challenged the request. The headers on those responses '
             'describe the challenge page, not the asset, so they are excluded from '
-            'the conclusions above rather than quietly folded in.',
+            'the conclusions above rather than quietly folded in, and the audit '
+            'stops rather than spending the remaining probes on the same page.\n\n'
+            'This is normally the portal\'s own egress IP being challenged after a '
+            'burst of probes, not a problem with the origin and not what crawlers '
+            'see. It also contaminates anything else this pull fetched afterwards — '
+            'check the robots.txt baseline before trusting it, and confirm with '
+            '`CaptchaState` in the WAF logs for this client IP.',
             {'assets': _brief(challenged)},
             impact=_of(challenged, records),
         ))

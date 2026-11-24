@@ -231,6 +231,34 @@ class TestOrdering:
         assert LogPull.PHASE_PROBING in phases
         assert LogPull.PHASE_PROPOSING in phases
 
+    def test_the_robots_fetch_happens_before_the_probe_burst(
+            self, app, db, user, account, monkeypatch):
+        """The audit fires up to 48 x 4 requests at one origin in seconds,
+        which is what a WAF challenges. Once the portal's IP is challenged
+        every later request gets a CAPTCHA at HTTP 200 — and a CAPTCHA page
+        parses as a valid robots.txt with no rules.
+
+        Pull #35 ran them the other way round and reported a customer's
+        56-rule file as blocking nothing, two minutes after its own probes
+        had tripped the WAF.
+        """
+        order = []
+        monkeypatch.setattr(background_tasks, '_header_audit_for',
+                            lambda pull: order.append('audit') or {})
+        monkeypatch.setattr(background_tasks, '_robots_proposal_for',
+                            lambda *a, **k: order.append('robots') or {})
+
+        pull = make_pull(db, user, account, result=WITH_TARGETS)
+        _run_followups(app, pull, lambda payload: None)
+        assert order == ['robots', 'audit']
+
+    def test_an_audit_with_no_targets_does_not_reorder_the_proposal(
+            self, app, db, user, account, probes):
+        pull = make_pull(db, user, account,
+                         result={'analysis': {'audit_targets': []}})
+        _run_followups(app, pull, lambda payload: None)
+        assert probes['robots'] and not probes['audit']
+
 
 class TestRobotsProvenance:
     def test_an_auto_proposal_is_marked_as_fetched_not_pasted(
