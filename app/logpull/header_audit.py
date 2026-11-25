@@ -2,9 +2,18 @@
 conditional replay.
 
 The log rows say how often an asset is refetched. They do not say *why*. This
-fetches the assets the analysis identified and records what a browser actually
-receives — freshness lifetime, validators, compression — and then asks the
-origin three separate conditional questions.
+fetches the assets the analysis identified and records what the origin actually
+returns — freshness lifetime, validators, compression — and then asks it three
+separate conditional questions.
+
+**It identifies itself honestly.** This audit used to send a verbatim Chrome
+string, on the reasoning that it should see what a browser sees. That disguise
+is what got it CAPTCHA'd: a client claiming to be Chrome while fingerprinting
+as something else is exactly what bot mitigation exists to catch. It now sends
+`app.probe_identity`'s configurable User-Agent, which a WaaS bot rule can
+allow-list. The cost is that an origin varying on `User-Agent` may hand a real
+browser different headers than the ones reported here, so the UA used is
+recorded in the result.
 
 **Why three probes and not one.** A single request carrying both validators
 is the obvious test and it is the one that hides the most common cause. Under
@@ -47,16 +56,19 @@ from urllib.parse import quote, urlsplit
 
 import requests
 
+from app.probe_identity import DEFAULT_USER_AGENT
 from app.profiler.cache_analysis import parse_cache_control
 from app.traffic_insights import _pct, _rate
 
 logger = logging.getLogger(__name__)
 
-USER_AGENT = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
-              '(KHTML, like Gecko) Chrome/154.0.0.0 Safari/537.36')
-
+#: No `User-Agent` here. It is resolved per request from
+#: `app.probe_identity.probe_user_agent()`, which is configurable and is what
+#: the customer's WaaS bot rule allow-lists. This audit used to send a verbatim
+#: Chrome string so it would see the headers a browser sees; that disguise is
+#: exactly what got it CAPTCHA'd, because a client claiming to be Chrome while
+#: fingerprinting otherwise is what bot mitigation is for.
 BASE_HEADERS = {
-    'User-Agent': USER_AGENT,
     'Accept': '*/*',
     'Accept-Encoding': 'gzip, deflate, br',
 }
@@ -141,9 +153,10 @@ class _Probe:
 
 
 def _get(url, extra_headers=None, timeout=PROBE_TIMEOUT, label='get',
-         session=None):
+         session=None, user_agent=DEFAULT_USER_AGENT):
     probe = _Probe(label)
     headers = dict(BASE_HEADERS)
+    headers['User-Agent'] = user_agent
     if extra_headers:
         headers.update(extra_headers)
     getter = session.get if session is not None else requests.get
@@ -207,7 +220,8 @@ def _classify(record):
     return VERDICT_OK if ims == 304 else VERDICT_NO_CONDITIONAL
 
 
-def probe_asset(target, *, session=None, timeout=PROBE_TIMEOUT, sleep=time.sleep):
+def probe_asset(target, *, session=None, timeout=PROBE_TIMEOUT, sleep=time.sleep,
+                user_agent=DEFAULT_USER_AGENT):
     """Baseline fetch plus the three conditional probes for one asset."""
     host = target['host']
     path = target['url']
@@ -220,7 +234,8 @@ def probe_asset(target, *, session=None, timeout=PROBE_TIMEOUT, sleep=time.sleep
         'probes': [],
     }
 
-    base = _get(url, label='baseline', timeout=timeout, session=session)
+    base = _get(url, label='baseline', timeout=timeout, session=session,
+                user_agent=user_agent)
     record['probes'].append(base.as_dict())
     record['status'] = base.status
     record['bytes'] = base.bytes
@@ -264,7 +279,8 @@ def probe_asset(target, *, session=None, timeout=PROBE_TIMEOUT, sleep=time.sleep
             if not extra:
                 continue
             sleep(INTER_PROBE_SLEEP)
-            probe = _get(url, extra, timeout=timeout, label=label, session=session)
+            probe = _get(url, extra, timeout=timeout, label=label,
+                         session=session, user_agent=user_agent)
             record['probes'].append(probe.as_dict())
             record[f'{label}_status'] = probe.status
             record[f'{label}_bytes'] = probe.bytes
@@ -286,7 +302,7 @@ def probe_asset(target, *, session=None, timeout=PROBE_TIMEOUT, sleep=time.sleep
 
 def audit(targets, *, session=None, timeout=PROBE_TIMEOUT, sleep=time.sleep,
           budget_seconds=AUDIT_BUDGET_SECONDS, clock=time.monotonic,
-          max_targets=MAX_TARGETS):
+          max_targets=MAX_TARGETS, user_agent=DEFAULT_USER_AGENT):
     """Probe each target in turn and summarize what the origin is doing.
 
     Serial on purpose. These requests hit a customer's live origin, and under
@@ -305,7 +321,7 @@ def audit(targets, *, session=None, timeout=PROBE_TIMEOUT, sleep=time.sleep,
             break
         try:
             records.append(probe_asset(target, session=session, timeout=timeout,
-                                       sleep=sleep))
+                                       sleep=sleep, user_agent=user_agent))
         except Exception as e:  # noqa: BLE001 — one bad target must not end the audit
             logger.warning('header audit failed for %s%s: %s',
                            target.get('host'), target.get('url'), e)
@@ -339,12 +355,17 @@ def audit(targets, *, session=None, timeout=PROBE_TIMEOUT, sleep=time.sleep,
         'challenge_aborted': challenge_aborted,
         'skipped_after_challenge': (len(planned) - len(records)
                                     if challenge_aborted else 0),
+        # On the record because the audit's entire output is cache headers,
+        # and an origin that varies on User-Agent can answer this client
+        # differently from a browser. Without it a confusing result is
+        # uninterpretable.
+        'user_agent': user_agent,
         'verdicts': verdicts,
         'assets': records,
     }
     result['findings'] = build_findings(
         records, challenge_aborted=challenge_aborted,
-        selected=len(planned))
+        selected=len(planned), user_agent=user_agent)
     return result
 
 
@@ -382,7 +403,8 @@ def _brief(records):
             for r in records[:8]]
 
 
-def build_findings(records, *, challenge_aborted=False, selected=None):
+def build_findings(records, *, challenge_aborted=False, selected=None,
+                   user_agent=DEFAULT_USER_AGENT):
     """`selected` is how many assets the audit set out to probe, which is not
     `len(records)` once a challenge cuts the run short. Reporting "1 of 1
     probed" for a run that covered one asset out of sixteen reads as a
@@ -495,15 +517,23 @@ def build_findings(records, *, challenge_aborted=False, selected=None):
             + ('\n\nNothing here describes this origin\'s cache headers. The audit '
                'did not find a problem and did not find an absence of one — it was '
                'prevented from looking.' if not usable else '')
-            + '\n\nThe cause is normally WaaS Bot Mitigation on this portal\'s own '
-              'client rather than anything about the origin: the audit sends a '
-              'browser User-Agent, and a client that fingerprints as neither a '
-              'browser nor a known bot lands in an unclassified BotDB category '
-              'whose follow-up action is a CAPTCHA. That fires on request volume '
-              'far below any rate limit, so it is not avoided by probing more '
-              'slowly. Confirm with `CaptchaState` and `AttackType` in the WAF '
-              'logs for this client IP. Allow-listing the portal\'s egress address '
-              'on the application restores the audit.',
+            + f'\n\nThis is about the probing client, not the origin\'s cache '
+              f'configuration. The audit identifies itself as `{user_agent}`. '
+              f'A client that WaaS Bot Mitigation cannot match in BotDB lands '
+              f'in an unclassified category whose follow-up action is a '
+              f'CAPTCHA, and that fires at request volumes far below any rate '
+              f'limit — so it is not avoided by probing more slowly.\n\n'
+              f'The fix is to make this client known: define a WaaS Bot '
+              f'Mitigation rule matching User-Agent `{user_agent}` from the '
+              f'portal\'s egress address and set its action to allow. Confirm '
+              f'the diagnosis with `CaptchaState` and `AttackType` in the WAF '
+              f'logs for that address.\n\n'
+              f'One alternative worth ruling out: the origin may run its own '
+              f'bot protection behind WaaS. This audit identifies itself '
+              f'honestly rather than impersonating a browser, so an origin '
+              f'that blocks non-browser clients will also land here. If the '
+              f'WAF logs show no challenge from WaaS, the challenge came from '
+              f'the origin.',
             {'assets': _brief(challenged), 'selected': total,
              'probed': len(records), 'skipped': skipped},
             impact=(f'{len(records)} of {total} selected assets probed'

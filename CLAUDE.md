@@ -135,6 +135,37 @@ and `traffic_compare` owns the more specific `/traffic/compare`.
 - `app/models.py` — `User`, `WaasAccount`, `AuditLog`, `ProxySession`, `SystemSettings`, `Feature`, notifications, reports, templates
 - `app/forms.py` — WTForms
 - `app/encryption.py` — Fernet encrypt/decrypt for API keys at rest
+- `app/probe_identity.py` — the User-Agent every origin-facing probe sends
+
+### Probe identity (`app/probe_identity.py`)
+
+Every request the portal makes to a **customer's own web server** — the log-pull
+header audit, the robots.txt fetch, and all three profiler modules — sends the
+same User-Agent, `WaaS Support Portal Agent`, overridable per deployment with
+the `PROBE_USER_AGENT` environment variable.
+
+**This string is load-bearing.** A WaaS Bot Mitigation rule matching it plus the
+portal's egress address is what exempts the portal from bot mitigation. Change
+it without updating that rule and the probes go back to being filed under
+`Uncategorized:Unclassified`, whose follow-up action is `CHALLENGE WITH CAPTCHA`.
+That is why it carries **no version number**: a `v2.0` suffix would bump the
+portal out of its own allow-list on the next release, silently.
+
+Two rules when touching probe code:
+
+- **Resolve the UA at an app-context boundary and pass it down as a value.**
+  `probe_user_agent()` is called only in `app/background_tasks.py`. Never call
+  it, or `current_app`, inside a probe module: `subresources.fetch_all` fans out
+  through a `gevent.pool.Pool`, and greenlets do not inherit the Flask app
+  context, so a lookup down there yields the default while the rest of the run
+  uses the configured string. Broken only when someone actually sets the env
+  var — i.e. exactly when it matters. `tests/test_probe_identity.py` guards
+  this; `app/logpull/` and `app/profiler/` must not import flask.
+- **Never impersonate a browser.** The header audit used to send a verbatim
+  Chrome string so it would see what a browser sees. The disguise is what got it
+  CAPTCHA'd. The cost of honesty is that an origin varying on `User-Agent` may
+  answer a real visitor differently, so the UA used is recorded in the audit
+  result and the site profile.
 
 ## WaaS API Documentation
 

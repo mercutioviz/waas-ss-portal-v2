@@ -26,6 +26,13 @@ class Config:
     WAAS_API_TIMEOUT = 30
     WAAS_API_RETRY_TOTAL = 1
 
+    # Identity the portal presents when probing a customer's own web server.
+    # Override only; the default lives in app/probe_identity.py, which this
+    # module cannot import (app/__init__.py imports config, so it would be
+    # circular) and must not duplicate. See that module before changing it:
+    # the WaaS bot rule that exempts this portal matches on the string.
+    PROBE_USER_AGENT = os.environ.get('PROBE_USER_AGENT')
+
     # Pagination
     ITEMS_PER_PAGE = 20
 

@@ -8,6 +8,7 @@ import pytest
 import requests
 import requests_mock
 
+from app.probe_identity import DEFAULT_USER_AGENT
 from app.profiler import probe as probe_mod
 from app.profiler.probe import (
     SsrfRejected,
@@ -339,3 +340,48 @@ class TestUrlNormalization:
 
         profile = run_probe('example.com')
         assert profile.target_url == 'https://example.com/'
+
+
+class TestProbeIdentity:
+    """What the profiler tells a customer's server it is.
+
+    The string is load-bearing: a WaaS Bot Mitigation rule matching it plus
+    the portal's egress address is what keeps these probes out of an
+    unclassified BotDB category whose follow-up action is a CAPTCHA.
+    """
+
+    def _base(self, stub_dns, stub_tls, http, host='example.com'):
+        stub_dns(['93.184.216.34'])
+        stub_tls(TlsResult(handshake_ok=True, tls_version='TLSv1.3'))
+        http.get(f'http://{host}/', status_code=301,
+                 headers={'Location': f'https://{host}/'})
+        http.get(f'https://www.{host}/', status_code=404)
+        http.get(f'https://{host}/', status_code=200, text='')
+        http.get(f'https://{host}/robots.txt', status_code=404)
+
+    def test_every_request_in_a_run_carries_the_given_ua(self, stub_dns,
+                                                         stub_tls, http):
+        self._base(stub_dns, stub_tls, http)
+        run_probe('https://example.com/', user_agent='Acme-Probe')
+        sent = {r.headers.get('User-Agent') for r in http.request_history}
+        assert sent == {'Acme-Probe'}
+
+    def test_the_default_is_the_shared_identity(self, stub_dns, stub_tls, http):
+        self._base(stub_dns, stub_tls, http)
+        run_probe('https://example.com/')
+        assert {r.headers.get('User-Agent') for r in http.request_history} == \
+            {DEFAULT_USER_AGENT}
+
+    def test_nothing_impersonates_a_browser(self, stub_dns, stub_tls, http):
+        self._base(stub_dns, stub_tls, http)
+        run_probe('https://example.com/')
+        assert not any('Mozilla' in (r.headers.get('User-Agent') or '')
+                       for r in http.request_history)
+
+    def test_the_profile_records_what_it_sent(self, stub_dns, stub_tls, http):
+        """An origin that varies on User-Agent can answer this probe
+        differently from a browser, so the reading needs the UA on it."""
+        self._base(stub_dns, stub_tls, http)
+        profile = run_probe('https://example.com/', user_agent='Acme-Probe')
+        assert profile.user_agent == 'Acme-Probe'
+        assert profile.to_dict()['user_agent'] == 'Acme-Probe'

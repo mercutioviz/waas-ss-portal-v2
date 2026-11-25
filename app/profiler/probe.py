@@ -11,7 +11,11 @@ Guardrails:
 - SSRF gate rejects loopback, link-local, RFC-1918, and reserved ranges
   AFTER DNS resolution — string checks on the hostname are defeatable via
   DNS rebinding.
-- Honest User-Agent identifies outbound requests.
+- Honest User-Agent identifies outbound requests. It comes from
+  `app.probe_identity` and is configurable, so a WaaS bot rule can allow-list
+  the portal; it is passed down as a value rather than read from app config in
+  here, because the subresource fan-out runs in greenlets that do not inherit
+  the Flask app context.
 - `verify=True` on TLS; cert failures are recorded, not silenced.
 """
 
@@ -25,6 +29,7 @@ from urllib.parse import urlparse
 
 import requests
 
+from app.probe_identity import DEFAULT_USER_AGENT
 from app.profiler import (
     apex_www,
     bot_mgmt,
@@ -47,7 +52,6 @@ from app.profiler.schemas import (
 
 logger = logging.getLogger(__name__)
 
-USER_AGENT = 'WaaS-Portal-Probe/2.0 (+https://v2.ssportal.waaslab.com/profiler)'
 GLOBAL_BUDGET_SECONDS = 25
 REQUEST_TIMEOUT_SECONDS = 8
 MAX_BODY_BYTES = 200_000
@@ -175,7 +179,8 @@ def _flatten_name(name_tuples) -> Optional[str]:
     return ', '.join(parts)
 
 
-def _http_get(url: str, timeout: float, allow_redirects: bool = False) -> HttpResult:
+def _http_get(url: str, timeout: float, allow_redirects: bool = False,
+              user_agent: str = DEFAULT_USER_AGENT) -> HttpResult:
     """One HTTP round-trip. Returns HttpResult; never raises."""
     parsed = urlparse(url)
     result = HttpResult(scheme=parsed.scheme, url=url)
@@ -185,7 +190,7 @@ def _http_get(url: str, timeout: float, allow_redirects: bool = False) -> HttpRe
             url,
             timeout=timeout,
             allow_redirects=allow_redirects,
-            headers={'User-Agent': USER_AGENT},
+            headers={'User-Agent': user_agent},
             stream=True,
         )
         result.status = r.status_code
@@ -263,7 +268,8 @@ def _robots_origin(profile: SiteProfile, fallback_origin: str) -> str:
     return fallback_origin
 
 
-def run_probe(target_url: str, emit: Optional[EmitCallback] = None) -> SiteProfile:
+def run_probe(target_url: str, emit: Optional[EmitCallback] = None,
+              user_agent: str = DEFAULT_USER_AGENT) -> SiteProfile:
     """Probe `target_url` and return a SiteProfile.
 
     `emit(step_key, phase, data)` is called with phase in
@@ -282,6 +288,9 @@ def run_probe(target_url: str, emit: Optional[EmitCallback] = None) -> SiteProfi
     port = parsed.port or (443 if parsed.scheme == 'https' else 80)
 
     profile = SiteProfile(target_url=normalized, dns=DnsResult(hostname=hostname))
+    # On the record: an origin that varies on User-Agent may answer a
+    # browser differently from this probe.
+    profile.user_agent = user_agent
 
     # 1. DNS
     emit('dns', 'start')
@@ -329,7 +338,8 @@ def run_probe(target_url: str, emit: Optional[EmitCallback] = None) -> SiteProfi
     try:
         _check_budget(deadline)
         profile.http_root = _http_get(
-            f'http://{hostname}/', min(REQUEST_TIMEOUT_SECONDS, _budget_remaining(deadline))
+            f'http://{hostname}/', min(REQUEST_TIMEOUT_SECONDS, _budget_remaining(deadline)),
+            user_agent=user_agent,
         )
         emit('http_redirect', 'ok', {
             'status': profile.http_root.status,
@@ -346,6 +356,7 @@ def run_probe(target_url: str, emit: Optional[EmitCallback] = None) -> SiteProfi
         profile.apex_www = apex_www.analyze(
             hostname, resolve=_resolve, is_public_ip=_is_public_ip,
             timeout=min(REQUEST_TIMEOUT_SECONDS, _budget_remaining(deadline)),
+            user_agent=user_agent,
         )
         emit('apex_www', 'ok', {
             'verdict': profile.apex_www.verdict,
@@ -360,7 +371,7 @@ def run_probe(target_url: str, emit: Optional[EmitCallback] = None) -> SiteProfi
         _check_budget(deadline)
         profile.https_root = _http_get(
             f'https://{hostname}/', min(REQUEST_TIMEOUT_SECONDS, _budget_remaining(deadline)),
-            allow_redirects=True,
+            allow_redirects=True, user_agent=user_agent,
         )
         emit('https_root', 'ok', {
             'status': profile.https_root.status,
@@ -407,6 +418,7 @@ def run_probe(target_url: str, emit: Optional[EmitCallback] = None) -> SiteProfi
         )
         profile.subresources = subresources_mod.fetch_all(
             discovered, hostname, budget_seconds=sub_budget,
+            user_agent=user_agent,
         )
         emit('subresources', 'ok', {
             'discovered': profile.subresources.discovered_count,
@@ -468,7 +480,7 @@ def run_probe(target_url: str, emit: Optional[EmitCallback] = None) -> SiteProfi
         robots_res = _http_get(
             f'{origin}/robots.txt',
             min(REQUEST_TIMEOUT_SECONDS, _budget_remaining(deadline)),
-            allow_redirects=True,
+            allow_redirects=True, user_agent=user_agent,
         )
         body = robots_res.body_snippet or ''
         if robots_res.error:

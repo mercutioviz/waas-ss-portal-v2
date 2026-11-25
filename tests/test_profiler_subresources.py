@@ -1,14 +1,21 @@
 """Tests for subresources.discover — HTML → absolute URL list.
 
-fetch_all is left to end-to-end verification because it involves network
-concurrency; the discover pass is where the regression risk lives. _fetch_one
-is covered directly below via requests_mock since it's a single synchronous
-call — that's where cache-header capture lives.
+The discover pass is where most of the regression risk lives, and _fetch_one
+is covered directly via requests_mock since it's a single synchronous call —
+that's where cache-header capture lives.
+
+`fetch_all` used to be left to end-to-end verification because it involves
+network concurrency. It is covered now, narrowly, because that concurrency is
+load-bearing for the User-Agent: it fans out through a `gevent.pool.Pool`, and
+greenlets do not inherit the Flask app context. The UA has to be bound at
+spawn time on the caller's greenlet, and nothing but a test of the fan-out
+itself can prove it was.
 """
 
 import requests_mock
 
-from app.profiler.subresources import _fetch_one, discover
+from app.probe_identity import DEFAULT_USER_AGENT
+from app.profiler.subresources import _fetch_one, discover, fetch_all
 
 
 BASE = 'https://acme.example.com/'
@@ -86,7 +93,49 @@ class TestDiscoverEdgeCases:
         assert discover(None, BASE) == []
 
 
+class TestUserAgentAcrossTheGreenletFanOut:
+    """The assertion the whole probe-identity design hinges on."""
+
+    def _run(self, **kwargs):
+        urls = [(f'{BASE}a{i}.js', 'script') for i in range(4)]
+        with requests_mock.Mocker() as m:
+            for url, _kind in urls:
+                m.head(url, status_code=200)
+            fetch_all(urls, 'acme.example.com', budget_seconds=5, **kwargs)
+            return [r.headers.get('User-Agent') for r in m.request_history]
+
+    def test_every_fanned_out_request_carries_the_configured_ua(self):
+        """Not just the first. A UA resolved inside the greenlet would come
+        back as the default here while the caller used the override."""
+        sent = self._run(user_agent='Acme-Probe')
+        assert len(sent) == 4
+        assert set(sent) == {'Acme-Probe'}
+
+    def test_the_default_applies_when_nothing_is_passed(self):
+        assert set(self._run()) == {DEFAULT_USER_AGENT}
+
+    def test_no_fanned_out_request_impersonates_a_browser(self):
+        assert not any('Mozilla' in (ua or '') for ua in self._run())
+
+
 class TestFetchOneCacheHeaders:
+    def test_the_head_probe_sends_the_given_user_agent(self):
+        with requests_mock.Mocker() as m:
+            m.head(BASE + 'app.js', status_code=200)
+            _fetch_one(BASE + 'app.js', 'script', ('acme', 'example.com'),
+                       user_agent='Acme-Probe')
+            assert m.request_history[0].headers['User-Agent'] == 'Acme-Probe'
+
+    def test_the_get_fallback_sends_it_too(self):
+        """A 405/501 on HEAD retries with GET — easy place to drop the UA."""
+        with requests_mock.Mocker() as m:
+            m.head(BASE + 'app.js', status_code=405)
+            m.get(BASE + 'app.js', status_code=200)
+            _fetch_one(BASE + 'app.js', 'script', ('acme', 'example.com'),
+                       user_agent='Acme-Probe')
+            assert [r.headers['User-Agent'] for r in m.request_history] == \
+                ['Acme-Probe', 'Acme-Probe']
+
     def test_captures_cache_control_and_etag(self):
         with requests_mock.Mocker() as m:
             m.head(BASE + 'app.js', status_code=200, headers={

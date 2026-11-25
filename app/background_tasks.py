@@ -167,6 +167,7 @@ def run_site_profile(app, profile_id: int, session_id: str, target_url: str) -> 
     status back to the SiteProfile row so no row is left stuck in 'probing'.
     """
     from app.models import SiteProfile
+    from app.probe_identity import probe_user_agent
     from app.profiler.probe import PROBE_STEPS, SsrfRejected, run_probe
     from app.profiler.recommender import recommend
     from app.socketio_events import clear_join_signal, pending_join
@@ -219,7 +220,11 @@ def run_site_profile(app, profile_id: int, session_id: str, target_url: str) -> 
             socketio.emit('profile_progress', payload, room=session_id)
 
         try:
-            profile = run_probe(target_url, emit=_emit)
+            # Resolved here, inside the app context, and passed down as a
+            # value: the subresource fan-out runs in greenlets that do not
+            # inherit it. See app/probe_identity.py.
+            profile = run_probe(target_url, emit=_emit,
+                                user_agent=probe_user_agent())
             recommendation = recommend(profile)
 
             profile_row.profile = profile.to_dict()
@@ -680,11 +685,12 @@ def _header_audit_for(pull):
     best-effort and a failure has to leave a readable card, not a failed pull.
     """
     from app.logpull.header_audit import audit
+    from app.probe_identity import probe_user_agent
 
     analysis = (pull.result or {}).get('analysis') or {}
     targets = analysis.get('audit_targets') or []
     try:
-        result = audit(targets)
+        result = audit(targets, user_agent=probe_user_agent())
     except Exception as e:  # noqa: BLE001 — the audit is best-effort
         logger.error(f'header audit for pull {pull.id} failed: '
                      f'{traceback.format_exc()}')
@@ -773,15 +779,19 @@ def _robots_proposal_for(app, pull, *, current_text=None, on_progress=None,
     not the file the origin serves, and every "what your current file stops"
     figure is measured against whatever `current_text` ended up being.
     """
+    from functools import partial
+
     from app.logpull.analysis import is_auditable_host
-    from app.logpull.robots import build_report
+    from app.logpull.robots import build_report, fetch_robots
     from app.logpull.store import PullStore
+    from app.probe_identity import probe_user_agent
 
     try:
         store = PullStore(app.instance_path, pull.id)
         result = build_report(
             store, pull.result or {}, current_text=current_text,
-            check_host=is_auditable_host, on_progress=on_progress)
+            check_host=is_auditable_host, on_progress=on_progress,
+            fetcher=partial(fetch_robots, user_agent=probe_user_agent()))
     except Exception as e:  # noqa: BLE001 — a failed proposal is reportable
         logger.error(f'robots proposal for pull {pull.id} failed: '
                      f'{traceback.format_exc()}')

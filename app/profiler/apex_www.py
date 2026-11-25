@@ -17,9 +17,8 @@ from urllib.parse import urlparse
 import requests
 import tldextract
 
+from app.probe_identity import DEFAULT_USER_AGENT
 from app.profiler.schemas import ApexWwwCheck
-
-USER_AGENT = 'WaaS-Portal-Probe/2.0 (+https://v2.ssportal.waaslab.com/profiler)'
 
 ResolveFn = Callable[[str], list[str]]
 IsPublicIpFn = Callable[[str], bool]
@@ -43,12 +42,14 @@ def _safe_to_fetch(addrs: list[str], is_public_ip: IsPublicIpFn) -> bool:
     return bool(addrs) and all(is_public_ip(ip) for ip in addrs)
 
 
-def _no_follow_status_and_location(url: str, timeout: float) -> tuple[Optional[int], Optional[str]]:
+def _no_follow_status_and_location(
+        url: str, timeout: float,
+        user_agent: str = DEFAULT_USER_AGENT) -> tuple[Optional[int], Optional[str]]:
     """One no-follow HTTPS GET. Never raises — returns (None, None) on any failure."""
     try:
         r = requests.get(
             url, timeout=timeout, allow_redirects=False,
-            headers={'User-Agent': USER_AGENT}, stream=True,
+            headers={'User-Agent': user_agent}, stream=True,
         )
         location = r.headers.get('Location')
         r.close()
@@ -71,6 +72,7 @@ def analyze(
     resolve: ResolveFn,
     is_public_ip: IsPublicIpFn,
     timeout: float = 8.0,
+    user_agent: str = DEFAULT_USER_AGENT,
 ) -> ApexWwwCheck:
     """Probe the apex/www pair for `hostname`. Returns an `ApexWwwCheck`
     with `applicable=False` if `hostname` isn't apex/www shaped (bare IP,
@@ -91,11 +93,11 @@ def analyze(
 
     if _safe_to_fetch(apex_addrs, is_public_ip):
         check.apex_status, check.apex_redirect_target = _no_follow_status_and_location(
-            f'https://{apex}/', timeout,
+            f'https://{apex}/', timeout, user_agent,
         )
     if _safe_to_fetch(www_addrs, is_public_ip):
         check.www_status, check.www_redirect_target = _no_follow_status_and_location(
-            f'https://{www_host}/', timeout,
+            f'https://{www_host}/', timeout, user_agent,
         )
 
     if check.apex_status in (301, 302, 307, 308):

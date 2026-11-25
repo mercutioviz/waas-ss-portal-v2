@@ -246,6 +246,11 @@ class SiteProfile:
     apex_www: ApexWwwCheck = field(default_factory=ApexWwwCheck)
     cache_analysis: CacheAnalysisReport = field(default_factory=CacheAnalysisReport)
     robots: RobotsReport = field(default_factory=RobotsReport)
+    #: What this probe identified itself as. Recorded because an origin that
+    #: varies on User-Agent can answer it differently from a browser, and
+    #: because it is the string a WaaS bot rule allow-lists. Empty on rows
+    #: stored before the field existed.
+    user_agent: str = ''
 
     def to_dict(self) -> dict:
         return asdict(self)

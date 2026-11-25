@@ -392,6 +392,14 @@ def _limits(meta, analysis, header_audit, robots):
             f'live{when}. It reflects configuration at that moment, which may '
             f'differ from the collection window, and it is a sample of assets '
             f'rather than a survey of the site.')
+        probe_ua = (header_audit or {}).get('user_agent')
+        if probe_ua:
+            out.append(
+                f'Those probes identified themselves as "{probe_ua}" rather '
+                f'than impersonating a browser. An origin that varies on '
+                f'User-Agent, or serves non-browser clients different '
+                f'cache directives, may therefore answer a real visitor '
+                f'differently from what is reported here.')
         if (header_audit or {}).get('budget_exceeded'):
             out.append(
                 f'The audit stopped at its time budget before probing every '

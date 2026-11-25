@@ -820,7 +820,32 @@ class TestAudit:
                       if f['code'] == 'audit_challenged')['detail']
         assert 'Bot Mitigation' in detail
         assert 'not avoided by probing more slowly' in detail
-        assert 'Allow-listing' in detail
+
+    def test_the_finding_names_the_ua_to_put_in_the_bot_rule(self):
+        """The remediation is a WaaS bot rule keyed on this exact string, so
+        the finding has to quote the string actually sent — interpolated, not
+        hard-coded, or it goes stale the moment someone overrides it."""
+        session = FakeSession({}, {'Content-Type': 'text/html'},
+                              body=b'<html>captcha</html>')
+        result = audit([TARGET], session=session, sleep=no_sleep,
+                       user_agent='Acme-Probe')
+        detail = next(f for f in result['findings']
+                      if f['code'] == 'audit_challenged')['detail']
+        assert 'Acme-Probe' in detail
+        assert 'set its action to allow' in detail
+        assert 'browser User-Agent' not in detail
+
+    def test_the_finding_offers_origin_bot_protection_as_an_alternative(self):
+        """The audit no longer impersonates a browser, so an origin that
+        blocks non-browser clients lands here too. Blaming WaaS unconditionally
+        would send the customer to the wrong place."""
+        session = FakeSession({}, {'Content-Type': 'text/html'},
+                              body=b'<html>captcha</html>')
+        detail = next(f for f in audit([TARGET], session=session,
+                                       sleep=no_sleep)['findings']
+                      if f['code'] == 'audit_challenged')['detail']
+        assert 'bot protection' in detail
+        assert 'the challenge came from the origin' in detail
 
     def test_a_partial_audit_still_reports_what_it_measured(self):
         """A challenge after some usable probes is a different sentence from

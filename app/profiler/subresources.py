@@ -29,6 +29,7 @@ import requests
 import tldextract
 from bs4 import BeautifulSoup
 
+from app.probe_identity import DEFAULT_USER_AGENT
 from app.profiler.cache_analysis import parse_cache_control
 from app.profiler.schemas import SubresourceHit, SubresourceReport
 
@@ -39,7 +40,6 @@ SUBRESOURCE_BUDGET_SECONDS = 12
 POOL_SIZE = 8
 PER_REQUEST_TIMEOUT = 5
 
-USER_AGENT = 'WaaS-Portal-Probe/2.0 (+https://v2.ssportal.waaslab.com/profiler)'
 
 _extractor = tldextract.TLDExtract(suffix_list_urls=None, cache_dir=None, fallback_to_snapshot=True)
 # Prime the parser (loads the bundled PSL) once at import.
@@ -129,7 +129,8 @@ def discover(html: str, base_url: str) -> list[tuple[str, str]]:
     return list(discovered.items())
 
 
-def _fetch_one(url: str, kind: str, primary_domain_key: tuple[str, str]) -> SubresourceHit:
+def _fetch_one(url: str, kind: str, primary_domain_key: tuple[str, str],
+               user_agent: str = DEFAULT_USER_AGENT) -> SubresourceHit:
     """HEAD-first probe of a single subresource, HTTP timing captured."""
     parsed = urlparse(url)
     host = parsed.hostname or ''
@@ -145,14 +146,14 @@ def _fetch_one(url: str, kind: str, primary_domain_key: tuple[str, str]) -> Subr
             url,
             timeout=PER_REQUEST_TIMEOUT,
             allow_redirects=True,
-            headers={'User-Agent': USER_AGENT},
+            headers={'User-Agent': user_agent},
         )
         if r.status_code in (405, 501):
             r = requests.get(
                 url,
                 timeout=PER_REQUEST_TIMEOUT,
                 allow_redirects=True,
-                headers={'User-Agent': USER_AGENT},
+                headers={'User-Agent': user_agent},
                 stream=True,
             )
             r.close()
@@ -178,6 +179,7 @@ def fetch_all(
     urls_with_kind: Iterable[tuple[str, str]],
     primary_host: str,
     budget_seconds: float = SUBRESOURCE_BUDGET_SECONDS,
+    user_agent: str = DEFAULT_USER_AGENT,
 ) -> SubresourceReport:
     """Fan out HEAD probes across the URLs, honoring a hard wall-clock cap."""
     all_urls = list(urls_with_kind)
@@ -192,7 +194,15 @@ def fetch_all(
     primary_key = (primary.domain, primary.suffix)
 
     pool = gevent.pool.Pool(POOL_SIZE)
-    greenlets = [pool.spawn(_fetch_one, url, kind, primary_key) for url, kind in fetch_list]
+    # `user_agent` is bound HERE, at spawn time, on the caller's greenlet.
+    # Resolving it inside `_fetch_one` would not work: a gevent greenlet
+    # starts with a fresh ContextVar set and does not inherit the Flask app
+    # context, so a `current_app` lookup down there raises and any fallback
+    # silently yields the default while the rest of the run uses the
+    # configured string. A plain string crosses the boundary; a context
+    # does not.
+    greenlets = [pool.spawn(_fetch_one, url, kind, primary_key, user_agent)
+                 for url, kind in fetch_list]
     finished = gevent.wait(greenlets, timeout=budget_seconds)
     report.budget_exceeded = len(finished) < len(greenlets)
 

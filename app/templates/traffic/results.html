@@ -699,6 +699,14 @@
                  were skipped rather than left half-measured.') }}
         </p>
         {% endif %}
+        {% if header_audit.get('user_agent') %}
+        <p class="text-muted small mt-2 mb-0">
+            {{ _('Probed as') }} <code>{{ header_audit['user_agent'] }}</code> —
+            {{ _('the portal identifies itself rather than impersonating a browser,
+                 so an origin that varies on User-Agent may answer a real visitor
+                 differently from what is shown here.') }}
+        </p>
+        {% endif %}
         {% if header_audit.get('challenge_aborted') %}
         <p class="text-muted small mt-2 mb-0">
             {{ _('WaaS challenged the portal\'s client after %(probed)s of

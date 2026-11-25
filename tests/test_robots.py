@@ -47,6 +47,7 @@ from app.logpull.robots import (
     render_file,
     request_path,
 )
+from app.probe_identity import DEFAULT_USER_AGENT
 from app.logpull.store import PullStore
 from app.logpull.windows import MODE_SAMPLE
 from app.models import LogPull, User, WaasAccount
@@ -915,9 +916,11 @@ class FakeSession:
     def __init__(self, response):
         self._response = response
         self.calls = []
+        self.headers = []
 
     def get(self, url, **kwargs):
         self.calls.append(url)
+        self.headers.append(kwargs.get('headers') or {})
         return self._response
 
 
@@ -977,6 +980,31 @@ class TestFetchRobots:
         result = fetch_robots(HOST, session=session)
         assert result['text'] is None
         assert result['error'] == 'HTTP 403'
+
+    def test_it_sends_the_shared_probe_identity_by_default(self):
+        """One string across every origin-facing probe, so a single WaaS bot
+        rule covers them. This fetch used to send its own third variant."""
+        session = FakeSession(FakeResponse(REAL_FILE))
+        fetch_robots(HOST, session=session)
+        assert session.headers[0]['User-Agent'] == DEFAULT_USER_AGENT
+        assert 'Mozilla' not in session.headers[0]['User-Agent']
+
+    def test_a_configured_identity_is_what_goes_on_the_wire(self):
+        session = FakeSession(FakeResponse(REAL_FILE))
+        fetch_robots(HOST, session=session, user_agent='Acme-Probe')
+        assert session.headers[0]['User-Agent'] == 'Acme-Probe'
+
+    def test_the_result_records_what_was_sent(self):
+        session = FakeSession(FakeResponse(REAL_FILE))
+        result = fetch_robots(HOST, session=session, user_agent='Acme-Probe')
+        assert result['user_agent'] == 'Acme-Probe'
+
+    def test_a_challenged_fetch_records_it_too(self):
+        """Which identity was challenged is the whole diagnostic question."""
+        session = FakeSession(FakeResponse(CAPTCHA_BODY,
+                                           content_type='text/html'))
+        result = fetch_robots(HOST, session=session, user_agent='Acme-Probe')
+        assert result['user_agent'] == 'Acme-Probe'
 
 
 class TestNoBaseline:

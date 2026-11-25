@@ -43,6 +43,7 @@ import re
 from datetime import datetime
 
 from app.logpull.crawlers import classify_ua, looks_like_crawler
+from app.probe_identity import DEFAULT_USER_AGENT
 from app.traffic_insights import _int, _is_static, _pct, _rate, _text
 
 logger = logging.getLogger(__name__)
@@ -1260,7 +1261,7 @@ def looks_like_challenge(text, content_type=None):
 
 
 def fetch_robots(host, *, session=None, timeout=FETCH_TIMEOUT,
-                 check_host=None):
+                 check_host=None, user_agent=DEFAULT_USER_AGENT):
     """Fetch `https://<host>/robots.txt` as served.
 
     `Host` comes off the wire in the log rows, so it is attacker-influenced
@@ -1287,7 +1288,7 @@ def fetch_robots(host, *, session=None, timeout=FETCH_TIMEOUT,
         response = getter(
             f'https://{host}/robots.txt', timeout=timeout,
             allow_redirects=True, stream=True,
-            headers={'User-Agent': 'Mozilla/5.0 (compatible; WaaS-Portal/2.0)',
+            headers={'User-Agent': user_agent,
                      'Accept': 'text/plain,*/*'})
         body = response.raw.read(MAX_ROBOTS_BYTES, decode_content=True) or b''
         status = response.status_code
@@ -1308,9 +1309,10 @@ def fetch_robots(host, *, session=None, timeout=FETCH_TIMEOUT,
             'challenge': True, 'text': None, 'status': status,
             'content_type': content_type,
             'body': text[:MAX_CHALLENGE_SAMPLE],
+            'user_agent': user_agent,
         }
     return {'error': None, 'status': status, 'content_type': content_type,
-            'text': text}
+            'text': text, 'user_agent': user_agent}
 
 
 # --- orchestration ---------------------------------------------------------
