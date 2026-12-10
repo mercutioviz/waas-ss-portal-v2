@@ -276,4 +276,4 @@ Details under "Known limitations" in `CHANGELOG.md`.
 - Assume the WaaS API surface is the source of truth for what's possible — read `app/waas_client.py` before proposing new integrations, and consult the Swagger UIs above for field-level detail.
 - Don't preserve v1 behavior for its own sake. v2 exists to change things — if a v1 pattern is bad, redesign it.
 - Confirm before touching systemd, nginx, or `/etc/`.
-- A pytest suite lives in `tests/` (38 files, ~1200 tests; `python -m pytest -q`, about two minutes). Extend it alongside new features — don't bootstrap a second one.
+- A pytest suite lives in `tests/` (48 files, ~1600 tests; `python -m pytest -q`, about two minutes). Extend it alongside new features — don't bootstrap a second one.

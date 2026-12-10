@@ -8,6 +8,15 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v2.1.0] — 2026-12-10
+
+The release where v2 stopped being a rewrite and became the portal. The
+cutover is the headline; the rest is the first work done with production
+actually depending on it — nightly backups for a database nothing was backing
+up, and two reports that answer commercial questions rather than configuration
+ones (did the trial earn the renewal, and what is this account paying for
+twice).
+
 ### Fixed — Consolidation Advisor: four bugs from the first live scans (2026-12-10)
 
 The first real scans surfaced four faults. The reported one — a crash — was
@@ -52,6 +61,23 @@ half-scanned account look complete; following the pages is still to do.
 Verified against live Perdue (30 apps via v4) and Darklab (17 via v2, real
 `license_plan` objects, collection running clean in greenlets).
 
+### Fixed — "Show all accounts" can show all accounts (2026-12-10)
+
+The button linked to the bare `/consolidation/`, which falls back to the
+portal-wide account scope held in the session — so the filter was reapplied
+and the page came back identical. The scope is persistent and set from the
+navbar switcher, so it was always populated and the button was dead on every
+visit. `account_id=all` is now the explicit opt-out; it deliberately does not
+clear the scope, and the card header names what it is showing either way.
+The list being silently narrowed with nothing on screen to say so is most of
+why this read as a broken button rather than a missing feature.
+
+Alongside it: the route wrote `session['current_account_id']` from the query
+parameter *before* checking ownership, so a foreign or shared id passed the
+write, failed the owner-only lookup, and rendered every account's scans under
+the heading of one. Not an access leak — the scope is revalidated on every
+request — but the same confusing symptom from the other direction.
+
 ### Added — Consolidation Advisor, phase 1 (2026-12-10)
 
 Customers pay per WaaS application. `/consolidation` scans one account for
@@ -82,11 +108,11 @@ v4 API investigation behind it are in `docs/CONSOLIDATION_ADVISOR.md`.
 - `ConsolidationScan` model + migration `f91d3c7a0e52`; background scan with
   SocketIO progress; ~210 new tests.
 
-**Known limitation:** three assumptions are still unverified against a live
-account — the real `license_plan` values, that the four security sections are
-app-wide, and that `app_profiles` host matching dispatches as its schema
-implies. Until checked, each is treated conservatively. See §11 of the design
-doc.
+**Known limitation:** two assumptions are still unverified against a live
+account — that the four security sections are genuinely app-wide, and that
+`app_profiles` host matching dispatches as its schema implies. Until checked,
+each is treated conservatively. The third, the real `license_plan` values, was
+settled by the live scans above. See §11 of the design doc.
 
 ### Cutover — v2 is now the production portal (2026-11-20)
 
@@ -198,6 +224,12 @@ the snapshot, only the module it calls.
 
 ### Known limitations
 
+- **The v2 application list is paginated and only the first page is fetched.**
+  A Consolidation Advisor scan of an account with more applications than one
+  page holds would assess a subset. `_warn_if_truncated` detects it and
+  records it on the scan, so a half-scanned account cannot quietly look
+  complete, but following the pages is still to do. The v4 path, used for
+  every account without v2 credentials, is unaffected.
 - **Backups are local-only.** They sit on the same filesystem as the database,
   so they cover a bad migration or an accidental delete but not loss of the
   host. An off-host copy was deliberately deferred; the push step is the

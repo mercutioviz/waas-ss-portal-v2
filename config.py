@@ -4,8 +4,11 @@ from pathlib import Path
 
 basedir = os.path.abspath(os.path.dirname(__file__))
 
-# Application version
-VERSION = '2.0.0-dev'
+# Application version. Rendered on every page as `app_version`, so it is the
+# only thing telling someone looking at a running portal which build they are
+# on. Bump it in the release commit, before tagging — it sat at '2.0.0-dev'
+# through the whole of v2.0.0 and said nothing useful to anyone.
+VERSION = '2.1.0'
 
 
 class Config:
