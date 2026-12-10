@@ -8,6 +8,14 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Changed
+
+- The version is now read from a `VERSION` file at the repo root instead of
+  being hard-coded in `config.py`. `config.VERSION` and the `app_version`
+  template variable are unchanged, so a release bump only has to touch the one
+  file. A missing or empty `VERSION` renders as `0.0.0-unknown` rather than
+  failing to boot.
+
 ## [v2.1.0] — 2026-12-10
 
 The release where v2 stopped being a rewrite and became the portal. The

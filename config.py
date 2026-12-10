@@ -4,11 +4,25 @@ from pathlib import Path
 
 basedir = os.path.abspath(os.path.dirname(__file__))
 
-# Application version. Rendered on every page as `app_version`, so it is the
-# only thing telling someone looking at a running portal which build they are
-# on. Bump it in the release commit, before tagging — it sat at '2.0.0-dev'
-# through the whole of v2.0.0 and said nothing useful to anyone.
-VERSION = '2.1.0'
+# Application version, read from the VERSION file at the repo root — that file
+# is the single source of truth, so bump it (not this module) in the release
+# commit, before tagging. It sat at '2.0.0-dev' through the whole of v2.0.0 and
+# said nothing useful to anyone.
+#
+# Rendered on every page as `app_version`, so it is the only thing telling
+# someone looking at a running portal which build they are on. A missing or
+# empty VERSION file is reported rather than raised: the version is cosmetic
+# and must not be able to take the portal down, but the placeholder is obvious
+# enough in the footer to point at a half-finished deploy.
+def _read_version(default='0.0.0-unknown'):
+    try:
+        version = (Path(basedir) / 'VERSION').read_text(encoding='utf-8').strip()
+    except OSError:
+        return default
+    return version or default
+
+
+VERSION = _read_version()
 
 
 class Config:
