@@ -8,6 +8,50 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Consolidation Advisor: four bugs from the first live scans (2026-12-10)
+
+The first real scans surfaced four faults. The reported one — a crash — was
+the least damaging; two of the others produced confident wrong answers.
+
+- **A 30-application account scanned as zero and reported "no consolidation
+  candidates found".** `GET /v2/waasapi/applications/` answers an account with
+  no v2 credentials with **HTTP 200 and `{"errors": [...]}`**, not a 4xx, so
+  nothing raised and `extract_app_list` read it as an empty account. Scans of
+  Perdue (30 apps), Bunzl (47) and McKee all rendered as clean empty reports.
+  `list_applications_v2()` now rejects any body without a `results` key; the
+  scan only tries v2 when the account has v2 credentials and otherwise lists
+  via v4; and an empty list aborts the scan instead of producing a report,
+  because "we listed nothing" and "nothing is worth merging" are different
+  claims.
+- **Every API call in the fan-out failed with "Working outside of application
+  context".** `_make_request` reaches `current_app` *indirectly*:
+  `_ensure_auth` reads `self._account.api_key`, a property that decrypts via
+  `current_app.config['SECRET_KEY']`. Greenlets do not inherit the app
+  context. Fan-out clients are now detached from their account after being
+  built in the parent, so `_ensure_auth` is a no-op and the resolved auth
+  header is reused. The previous claim that `_make_request` needed no context
+  was wrong and is corrected in the design doc.
+- **`license_plan` is an object, not a string** —
+  `{"name": …, "expiry": …, "expired_state": …}`, undocumented in either
+  Swagger spec. `.strip()` on it crashed the Darklab scan. Only
+  `license.plan_name()` reads it now, and no shape can crash it. `Developer`
+  turns out to be a real plan with no published limits: read successfully,
+  mapped to unknown, and reported as "read but not modelled" rather than
+  blaming absent credentials.
+- **Clusters were classified against the account's tier, not their own.**
+  Plans are per application — one account runs Developer, Advanced and
+  Premium across 17 apps — and `account_tier` ignores unknown tiers, so a
+  single Premium application made the whole account read Premium and would
+  have judged a Developer cluster by Premium's limits. Feasibility is now
+  judged on `Cluster.tier`.
+
+Also surfaced: the v2 application list is paginated and only the first page is
+fetched. `_warn_if_truncated` records that on the scan rather than letting a
+half-scanned account look complete; following the pages is still to do.
+
+Verified against live Perdue (30 apps via v4) and Darklab (17 via v2, real
+`license_plan` objects, collection running clean in greenlets).
+
 ### Added — Consolidation Advisor, phase 1 (2026-12-10)
 
 Customers pay per WaaS application. `/consolidation` scans one account for

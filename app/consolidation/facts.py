@@ -18,7 +18,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from app.consolidation.license import TIER_UNKNOWN, normalise_tier
+from app.consolidation.license import (TIER_UNKNOWN, normalise_tier,
+                                       plan_is_active, plan_name)
 
 #: Sources whose failure makes an application unassessable. These three carry
 #: hard blockers (`export` → region and dedicated IP, `log_servers` → export
@@ -257,6 +258,8 @@ class AppFacts:
     name: str
     app_id: str = ''
     license_plan_raw: str = ''
+    #: None when the plan says nothing about expiry (e.g. a v4-sourced scan).
+    license_plan_active: bool | None = None
     tier: str = TIER_UNKNOWN
     app_group: str = ''
 
@@ -360,14 +363,19 @@ def build_facts(summary, export=None, security=None, certificates=None,
         host for host in (hostname_of(d) for d in as_list(endpoints.get('domains'))) if host
     }))
 
-    license_plan_raw = (summary.get('license_plan') or '').strip()
+    # `license_plan` is an object on the v2 API, not a string. Go through
+    # plan_name() rather than touching it directly — calling .strip() on it
+    # here is what crashed a live scan on 2026-12-10.
+    raw_plan = summary.get('license_plan')
+    license_plan_raw = plan_name(raw_plan)
     stack, stack_observed_at = parse_stack(site_profile)
 
     return AppFacts(
         name=name,
         app_id=app_id,
         license_plan_raw=license_plan_raw,
-        tier=normalise_tier(license_plan_raw),
+        license_plan_active=plan_is_active(raw_plan),
+        tier=normalise_tier(raw_plan),
         app_group=str(summary.get('app_group') or '').strip(),
         domains=domains,
         region_primary=str(deployment.get('primary') or '').strip().lower(),

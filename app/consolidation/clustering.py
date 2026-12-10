@@ -94,6 +94,23 @@ class Cluster:
         return len(self.members)
 
     @property
+    def tier(self):
+        """The licence tier *this* cluster's applications are on.
+
+        Every member shares it, because tier is part of `MergeKey` — so a
+        cluster always has one well-defined tier, which the account as a
+        whole may not. Feasibility must be judged against this rather than
+        against an account-wide tier: an account can mix plans (observed
+        live: Developer, Advanced and Premium across one account's 17
+        applications), and `facts.account_tier` ignores unknown tiers when
+        deciding the account's, so a single Premium application made the
+        whole account read as Premium. Classifying a cluster of Developer
+        applications against Premium's limits would then claim a merge fits
+        a tier none of them are on.
+        """
+        return self.merge_key.tier
+
+    @property
     def apps_saved(self):
         return self.demand.apps_saved
 

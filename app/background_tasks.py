@@ -326,6 +326,31 @@ class ClientLease:
         return _lease()
 
 
+def _warn_if_truncated(v2_response, scan):
+    """Record when the v2 application list returned only its first page.
+
+    `list_applications_v2` fetches one page. The response carries `count` and
+    `next`, so a longer account would be silently half-scanned — the same
+    class of quiet undercount as reading an error document as an empty list.
+    Detected and surfaced rather than followed, because a partial scan the
+    reader knows about is safe and one they do not is not.
+    """
+    if not isinstance(v2_response, dict):
+        return
+    results = v2_response.get('results')
+    count = v2_response.get('count')
+    if v2_response.get('next') or (
+            isinstance(count, int) and isinstance(results, list)
+            and len(results) < count):
+        logger.warning(
+            'consolidation: v2 app list truncated for scan %s — got %s of %s',
+            scan.id, len(results or []), count)
+        scan.error_message = (
+            f'Only the first page of applications was listed '
+            f'({len(results or [])} of {count}). The report covers that page '
+            f'alone.')
+
+
 def _site_profiles_by_hostname(account_id):
     """Map hostname -> most recent completed site profile for an account.
 
@@ -473,31 +498,71 @@ def run_consolidation_scan(app, scan_id: int, session_id: str) -> None:
             # --- Everything that needs the app context happens here --------
             profiles_by_host = _site_profiles_by_hostname(account.id)
 
-            # One client per pool slot, built in this context. See ClientLease.
-            clients = [WaasClient.from_account(account)
-                       for _ in range(CONSOLIDATION_POOL_SIZE)]
-            for client in clients:
-                client.default_timeout = CONSOLIDATION_REQUEST_TIMEOUT
-            lease = ClientLease(clients)
+            # The client used for the listing calls keeps its account, so v2
+            # token refresh still works. It is only ever used here, in the
+            # app context — never handed to a greenlet.
+            lister = WaasClient.from_account(account)
+            lister.default_timeout = CONSOLIDATION_REQUEST_TIMEOUT
 
-            # v2 call: run it alone, before the v4 fan-out, so the auth
-            # header swap cannot race. license_plan is only available here.
+            # license_plan only exists on the v2 list, and the v2 endpoint
+            # answers an account without v2 credentials with HTTP 200 and an
+            # error document rather than a 4xx. Gate on the credentials the
+            # way profiler._v2_capable_accounts_for_user does, so the common
+            # case is not a round-trip whose success has to be second-guessed.
             summaries = []
-            tier_source = 'v2'
-            try:
-                summaries = extract_app_list(clients[0].list_applications_v2())
-            except WaasApiError as e:
-                # An API-key-only account cannot make v2 calls at all. Fall
-                # back to the v4 list, which carries no license_plan — the
-                # report then makes no feasibility claim and says why.
-                logger.info('consolidation: v2 app list unavailable (%s); '
-                            'falling back to v4 without license data', e)
-                summaries = extract_app_list(clients[0].list_applications())
-                tier_source = 'v4'
+            tier_source = 'v4'
+            if account.has_v2_credentials:
+                try:
+                    v2_response = lister.list_applications_v2()
+                    summaries = extract_app_list(v2_response)
+                    tier_source = 'v2'
+                    _warn_if_truncated(v2_response, scan)
+                except WaasApiError as e:
+                    logger.info('consolidation: v2 app list unavailable (%s); '
+                                'falling back to v4 without license data', e)
+
+            if tier_source == 'v4':
+                # No license_plan on this path, so the report makes no
+                # feasibility claim and says why.
+                summaries = extract_app_list(lister.list_applications())
+
+            # An account with no applications is a fact about the account.
+            # "We listed nothing" and "nothing is worth merging" are
+            # different claims and the report must not conflate them, so
+            # refuse to build a report that cannot distinguish them.
+            if not summaries:
+                raise WaasApiError(
+                    'The application list came back empty. That is either an '
+                    'account with no applications or a listing that did not '
+                    'work; this scan cannot tell which, so it has not '
+                    'produced a report.')
 
             scan.apps_total = len(summaries)
             db.session.commit()
             _emit('listed', total=len(summaries), tier_source=tier_source)
+
+            # Clients for the fan-out are **detached from the account**.
+            #
+            # `_make_request` reaches `current_app` indirectly: `_ensure_auth`
+            # reads `self._account.api_key`, which is a property that calls
+            # `app.encryption.decrypt_value` and that reads
+            # `current_app.config['SECRET_KEY']`. Greenlets do not inherit the
+            # Flask app context, so every call in the fan-out failed with
+            # "Working outside of application context" on 2026-12-10 — 85 of
+            # them in one scan, each swallowed into a per-app error.
+            #
+            # Clearing `_account` makes `_ensure_auth` a no-op, so the auth
+            # header resolved here in the app context is simply reused. It
+            # also keeps SQLAlchemy instances off the greenlets entirely.
+            # The trade is that a v2 token cannot refresh mid-scan; it is
+            # resolved fresh above and a scan is minutes, not hours.
+            clients = []
+            for _ in range(CONSOLIDATION_POOL_SIZE):
+                worker = WaasClient.from_account(account)
+                worker.default_timeout = CONSOLIDATION_REQUEST_TIMEOUT
+                worker._account = None
+                clients.append(worker)
+            lease = ClientLease(clients)
 
             # --- Fan-out: no app context, no shared client ------------------
             collected = {}
@@ -658,7 +723,7 @@ def _report_to_dict(built):
                 'title': section.title,
                 'blurb': section.blurb,
                 'apps_saved': section.apps_saved,
-                'clusters': [_cluster_to_dict(c, built.account_tier)
+                'clusters': [_cluster_to_dict(c, c.tier)
                              for c in section.clusters],
             }
             for section in built.sections

@@ -32,6 +32,17 @@ def account(app, db, user):
 
 
 @pytest.fixture
+def api_key_account(app, db, user):
+    """Account authenticated by API key, so `from_account` makes no network
+    call (the v2 path would attempt a real login)."""
+    acc = WaasAccount(user_id=user.id, account_name='Keyed', is_active=True)
+    acc.api_key = 'v4-only-key'
+    db.session.add(acc)
+    db.session.commit()
+    return acc
+
+
+@pytest.fixture
 def other_user(app, db):
     u = User(username='stranger', email='s@example.com', role='user', is_active=True)
     u.set_password('x')
@@ -317,6 +328,96 @@ class TestDelete:
         assert ConsolidationScan.query.count() == 1
 
 
+class TestV2ListRejectsErrorDocuments:
+    """Regression: a 30-application account scanned as zero and the report
+    said "no consolidation candidates were found".
+
+    The v2 `/applications/` endpoint answers an account with no v2
+    credentials with **HTTP 200** and a body of `{"errors": [...]}` rather
+    than a 4xx. `_make_request` sees a success and returns the error
+    document; `extract_app_list` finds no `results` key and yields `[]`. The
+    caller then reports an empty account as a finished, clean scan.
+
+    An empty success is the most dangerous failure this feature can have,
+    because it is indistinguishable from good news.
+    """
+
+    def _client(self):
+        from app.waas_client import WaasClient
+        return WaasClient.__new__(WaasClient)   # no __init__: no app context needed
+
+    def test_error_document_raises_instead_of_looking_empty(self, app):
+        from app.waas_client import WaasApiError
+
+        client = self._client()
+        client._make_request = lambda *a, **k: {
+            'errors': [{'code': 'auth', 'detail': 'not permitted'}]}
+
+        with app.app_context():
+            with pytest.raises(WaasApiError) as excinfo:
+                client.list_applications_v2()
+        assert 'not permitted' in str(excinfo.value) or 'errors' in str(excinfo.value)
+
+    def test_any_body_without_results_is_a_failure(self, app):
+        from app.waas_client import WaasApiError
+
+        client = self._client()
+        client._make_request = lambda *a, **k: {'detail': 'something else'}
+
+        with app.app_context():
+            with pytest.raises(WaasApiError):
+                client.list_applications_v2()
+
+    def test_a_genuine_empty_page_is_still_a_success(self, app):
+        # count 0 with a results key is a real answer: this account has no
+        # applications. It must not be conflated with the error document.
+        client = self._client()
+        client._make_request = lambda *a, **k: {
+            'count': 0, 'next': None, 'previous': None, 'results': []}
+
+        with app.app_context():
+            assert client.list_applications_v2()['results'] == []
+
+    def test_a_normal_page_passes_through(self, app):
+        client = self._client()
+        payload = {'count': 1, 'next': None, 'previous': None,
+                   'results': [{'id': 1, 'name': 'app-a'}]}
+        client._make_request = lambda *a, **k: payload
+
+        with app.app_context():
+            assert client.list_applications_v2() is payload
+
+
+class TestTruncationIsSurfaced:
+    """A second page we never fetched must not pass as the whole account."""
+
+    class _Scan:
+        id = 1
+        error_message = None
+
+    def test_next_page_sets_a_warning(self):
+        from app.background_tasks import _warn_if_truncated
+
+        scan = self._Scan()
+        _warn_if_truncated({'count': 120, 'next': 'https://…/?page=2',
+                            'results': [{}] * 50}, scan)
+        assert scan.error_message and 'first page' in scan.error_message
+
+    def test_short_results_against_count_sets_a_warning(self):
+        from app.background_tasks import _warn_if_truncated
+
+        scan = self._Scan()
+        _warn_if_truncated({'count': 120, 'next': None, 'results': [{}] * 50}, scan)
+        assert scan.error_message is not None
+
+    def test_a_complete_page_is_silent(self):
+        from app.background_tasks import _warn_if_truncated
+
+        scan = self._Scan()
+        _warn_if_truncated({'count': 17, 'next': None, 'results': [{}] * 17}, scan)
+        assert scan.error_message is None
+
+
 class TestClientLease:
     """One WaasClient per concurrent greenlet — never two at once.
 
@@ -443,6 +544,54 @@ class TestScanOrchestration:
         assert facts.is_assessable          # certificates is only degrading
         assert facts.degraded_reasons
         assert facts.traffic_rules_count == 1
+
+    def test_fanout_clients_are_detached_from_the_account(
+            self, app, db, user, api_key_account):
+        """Regression: every call in the fan-out failed with "Working outside
+        of application context".
+
+        `_make_request` reaches `current_app` *indirectly* — `_ensure_auth`
+        reads `self._account.api_key`, a property that decrypts via
+        `current_app.config['SECRET_KEY']`. Greenlets do not inherit the app
+        context, so a client that still holds its account cannot make a
+        single call out there. Grepping `current_app` in waas_client.py does
+        not reveal this, which is exactly why it needs a test.
+        """
+        from app.waas_client import WaasClient
+
+        with app.app_context():
+            client = WaasClient.from_account(api_key_account)
+            assert client._account is not None
+            resolved = client.session.headers.get('Authorization')
+
+            client._account = None  # what run_consolidation_scan does
+
+        # Outside any app context, as a greenlet is: _ensure_auth must be a
+        # no-op and the header resolved earlier must survive.
+        client._ensure_auth()
+        assert client.session.headers.get('Authorization') == resolved
+
+    def test_an_account_bound_client_cannot_authenticate_in_a_greenlet(
+            self, app, db, user, api_key_account):
+        """The other half of the above: prove the hazard is real, so the
+        detachment above is not cargo-culted."""
+        import gevent
+
+        from app.waas_client import WaasClient
+
+        with app.app_context():
+            client = WaasClient.from_account(api_key_account)
+
+        failures = []
+
+        def worker():
+            try:
+                client._ensure_auth()
+            except Exception as e:  # noqa: BLE001 — that is the point
+                failures.append(type(e).__name__)
+
+        gevent.joinall([gevent.spawn(worker)], timeout=5)
+        assert failures, 'expected _ensure_auth to fail without an app context'
 
     def test_site_profile_is_matched_on_the_apps_domains(self):
         from app.background_tasks import _profile_for_app

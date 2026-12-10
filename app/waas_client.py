@@ -750,11 +750,35 @@ class WaasClient:
     def list_applications_v2(self):
         """List all applications via v2 API.
 
-        Returns the paginated response with 'results' containing application
-        objects with fields: id, name, basic_security, servers, app_group,
-        license_plan, etc.
+        Returns the paginated response — ``{count, next, previous, results}``
+        — where each result carries ``id``, ``name``, ``basic_security``,
+        ``servers``, ``app_group`` and ``license_plan``. Note that
+        ``license_plan`` is an **object**, not a string:
+        ``{"name": "Advanced", "expiry": ..., "expired_state": "Active"}``.
+
+        **Raises `WaasApiError` when the account cannot use the v2 API.**
+        This endpoint answers an account with no v2 credentials with
+        ``HTTP 200`` and a body of ``{"errors": [...]}`` rather than a 4xx,
+        so `_make_request` sees a success and returns the error document.
+        A caller that just reads ``results`` then gets an empty list and
+        concludes the account has no applications — which is how a
+        consolidation scan of a 30-application account reported zero and
+        rendered as "no candidates found" on 2026-12-10.
+
+        A response that is not a recognisable application list is therefore
+        a failure here, not an empty success.
         """
-        return self._make_request('GET', '/applications/', api_version='v2')
+        result = self._make_request('GET', '/applications/', api_version='v2')
+
+        if isinstance(result, dict) and 'results' not in result:
+            errors = result.get('errors') or result.get('error')
+            raise WaasApiError(
+                f'v2 application list unavailable: {errors}' if errors
+                else f'v2 application list returned no "results" key: '
+                     f'{sorted(result)[:6]}',
+                response_data=result,
+            )
+        return result
 
     def create_application_v2(self, data):
         """Create a new application via v2 API.

@@ -10,6 +10,8 @@ The rule under test throughout: **a failed read is not a default.** An empty
 tuple because the API said "none" and an empty tuple because the call 500'd
 must not be the same value.
 """
+import pytest
+
 from datetime import datetime, timedelta, timezone
 
 from app.consolidation.facts import (APP_WIDE_SECURITY_KEYS,
@@ -17,7 +19,7 @@ from app.consolidation.facts import (APP_WIDE_SECURITY_KEYS,
                                      ServerRef, account_tier, build_facts,
                                      parse_log_servers, parse_servers)
 from app.consolidation.license import (TIER_ADVANCED, TIER_LEGACY,
-                                       TIER_UNKNOWN)
+                                       TIER_PREMIUM, TIER_UNKNOWN)
 
 
 def export(domains=('app.example.com',), servers=(), region='eastus2',
@@ -129,6 +131,61 @@ class TestFailedReadsAreNotDefaults:
         facts = build_facts({'name': 'a'}, export=export(), log_servers=[])
         assert facts.is_assessable
         assert facts.log_servers == ()
+
+
+class TestLicensePlanIsAnObject:
+    """`license_plan` is a dict on the v2 API, not a string.
+
+    Regression for a live scan that died with "'dict' object has no attribute
+    'strip'". Neither Swagger spec documents the field, so the shape below is
+    what the API was observed to return on 2026-12-10:
+
+        {"name": "Advanced", "expiry": "...", "expired_state": "Active"}
+    """
+
+    def test_the_real_v2_shape_does_not_crash(self):
+        facts = build_facts({'name': 'a', 'license_plan': {
+            'name': 'Advanced',
+            'expiry': '2029-04-11T23:59:59Z',
+            'expired_state': 'Active',
+        }}, export=export())
+        assert facts.tier == TIER_ADVANCED
+        assert facts.license_plan_raw == 'Advanced'
+        assert facts.license_plan_active is True
+
+    def test_premium_object(self):
+        facts = build_facts({'name': 'a', 'license_plan': {'name': 'Premium'}},
+                            export=export())
+        assert facts.tier == TIER_PREMIUM
+
+    def test_developer_is_read_but_not_modelled(self):
+        # Live on real accounts; absent from the legacy-licence comparison,
+        # so it has no limits and must not inherit anyone else's.
+        facts = build_facts({'name': 'a', 'license_plan': {'name': 'Developer'}},
+                            export=export())
+        assert facts.license_plan_raw == 'Developer'
+        assert facts.tier == TIER_UNKNOWN
+
+    def test_lapsed_plan_is_recorded(self):
+        facts = build_facts({'name': 'a', 'license_plan': {
+            'name': 'Advanced', 'expired_state': 'Expired'}}, export=export())
+        assert facts.license_plan_active is False
+
+    def test_a_bare_string_still_works(self):
+        facts = build_facts({'name': 'a', 'license_plan': 'Premium'}, export=export())
+        assert facts.tier == TIER_PREMIUM
+
+    @pytest.mark.parametrize('plan', [
+        None, '', {}, [], 42, {'other': 'Advanced'}, {'name': None}, {'name': 42},
+    ])
+    def test_no_shape_crashes_and_none_guesses(self, plan):
+        facts = build_facts({'name': 'a', 'license_plan': plan}, export=export())
+        assert facts.tier == TIER_UNKNOWN
+
+    def test_a_dict_name_never_leaks_into_the_tier(self):
+        facts = build_facts({'name': 'a', 'license_plan': {'name': 'Legacy Advanced'}},
+                            export=export())
+        assert facts.tier == TIER_ADVANCED
 
 
 class TestTierAndSecurity:

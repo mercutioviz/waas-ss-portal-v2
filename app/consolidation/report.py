@@ -139,18 +139,25 @@ class Report:
         return [s for s in self.sections if s.clusters]
 
 
-def classify(cluster, tier):
-    """Which section a cluster belongs to, given the account's tier.
+def classify(cluster, account_tier=None):
+    """Which section a cluster belongs to.
+
+    Judged against **the cluster's own tier**, not the account's. Accounts
+    mix plans — one real account runs Developer, Advanced and Premium across
+    17 applications — and every member of a cluster shares a tier by
+    construction, so the cluster's is both well-defined and the only one
+    that makes the verdict true. ``account_tier`` is accepted and ignored so
+    existing callers keep working.
 
     "Fits no tier at all" is checked first because it is true independently
-    of what the account currently holds — so it is the one verdict this
-    report can give even when `license_plan` was unreadable.
+    of what anyone holds — the one verdict available even when the plan was
+    unreadable.
     """
     if cheapest_tier(cluster.demand) is None:
         return SECTION_INFEASIBLE
-    if tier == TIER_UNKNOWN:
+    if cluster.tier == TIER_UNKNOWN:
         return SECTION_UNEVALUATED
-    if evaluate(cluster.demand, tier).fits:
+    if evaluate(cluster.demand, cluster.tier).fits:
         return SECTION_NOW
     return SECTION_UPGRADE
 
@@ -202,11 +209,37 @@ def build_limitations(facts_list, unassessed, tier, degraded):
         )
 
     if tier == TIER_UNKNOWN:
+        # Three different reasons produce the same unknown tier, and telling
+        # the reader the wrong one sends them to fix the wrong thing.
+        unmodelled = sorted({
+            f.license_plan_raw for f in facts_list
+            if f.license_plan_raw and f.tier == TIER_UNKNOWN
+        })
+        readable = [f for f in facts_list if f.license_plan_raw]
+
+        if unmodelled:
+            notes.append(
+                'Licence plan(s) %s were read but have no published limits, so '
+                'no feasibility claim is made for applications on them. The '
+                'limits used here come from the legacy-licence comparison, '
+                'which documents Legacy, Advanced and Premium only.'
+                % ', '.join(unmodelled)
+            )
+        if not readable:
+            notes.append(
+                'No licence plan could be read for any application. '
+                'license_plan comes from the v2 application list, which needs '
+                'email and password credentials on the account; an API key '
+                'alone is not enough, and the v4 list does not carry it. No '
+                'feasibility claim is made against tier limits.'
+            )
+
+    lapsed = sorted({f.name for f in facts_list if f.license_plan_active is False})
+    if lapsed:
         notes.append(
-            'The account license tier could not be read. license_plan comes from '
-            'the v2 API, which needs email and password credentials on the '
-            'account; an API key alone is not enough. No feasibility claim is '
-            'made against tier limits.'
+            '%d application(s) report a licence that is not active, so their '
+            'tier limits may not apply: %s'
+            % (len(lapsed), ', '.join(lapsed[:8]) + ('…' if len(lapsed) > 8 else ''))
         )
 
     if degraded:
@@ -251,7 +284,7 @@ def build_report(facts_list, clusters=None):
     ]
     by_key = {s.key: s for s in sections}
     for cluster in clusters:
-        by_key[classify(cluster, tier)].clusters.append(cluster)
+        by_key[classify(cluster)].clusters.append(cluster)
 
     clustered = clustering.clustered_names(clusters)
     unclustered = [f for f in assessable if f.name not in clustered]

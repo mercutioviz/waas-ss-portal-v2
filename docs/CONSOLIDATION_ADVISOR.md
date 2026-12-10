@@ -189,7 +189,7 @@ kinds, and the kind determines what the report does with it.
 | Deployment region | `endpoints.deployment.primary/secondary` | app-wide | **Hard blocker** |
 | Dedicated IP | `endpoints.deployment.is_dedicated_ip` | app-wide | **Hard blocker** when relied on |
 | Log servers | `/log_servers/` (§1.1) | app-wide | **Hard blocker** if destinations differ |
-| License plan | `list_applications_v2().license_plan` | account | **Hard blocker** on Legacy *unless backends identical* (§2) |
+| License plan | `list_applications_v2().license_plan` (an **object**, per application — §11.1) | per app | **Hard blocker** when two apps differ; on Legacy, *unless backends identical* (§2) |
 | Frontend TLS | `endpoints.https.enable_tls_1_*`, `enable_pfs`, `cipher_suite_name` | app-wide | Reconcilable upward (union to strictest) |
 | App-wide security | `get_security_config()` ×4 | app-wide | Reconcilable to strictest, behaviour change named |
 | SNI certificates | `list_certificates(name)` | **per-domain** | Reconcilable — many SNI certs on one app is normal |
@@ -414,6 +414,41 @@ per app, a wall-clock budget, partial results kept — spawned via
 `socketio.start_background_task` with `pending_join(session_id)`, the pattern
 `run_site_profile` established.
 
+### 9.1.1 `WaasClient` must be detached before it crosses into a greenlet
+
+The fan-out is per *application within* one account, so unlike
+`overview_dashboard` it cannot rely on one greenlet per client. Two hazards,
+and the second was got wrong first time round:
+
+**Shared state.** `_make_request` mutates `self.session.headers`
+(`Authorization` vs `auth-api`) and `self.api_key`, then performs network I/O
+— which yields. Two greenlets on one client can interleave between the header
+write and the send. Hence `background_tasks.ClientLease`: a fixed pool, one
+client borrowed by one greenlet at a time.
+
+**The app context, which `waas_client.py` does not visibly need.** Grepping
+`current_app` in that file finds it only in `__init__` and
+`_resolve_v2_token`, which reads as "`_make_request` is context-free". It is
+not. `_ensure_auth` touches `self._account.api_key`, and that model property
+calls `app.encryption.decrypt_value`, which reads
+`current_app.config['SECRET_KEY']`. The first live scan therefore failed every
+single call with `Working outside of application context` — 85 of them in one
+run, each swallowed into a per-application error so the scan looked merely
+unlucky rather than broken.
+
+The fix is to **clear `_account` on the fan-out clients** after building them
+in the parent context. `_ensure_auth` then returns immediately and the auth
+header resolved in the parent is simply reused, which also keeps SQLAlchemy
+instances off the greenlets entirely. The trade is no v2 token refresh
+mid-scan; it is resolved fresh at the start and a scan is minutes.
+
+The client used for the *listing* calls keeps its account, because
+`list_applications_v2` needs `_ensure_auth(force_v2=True)` — and it is only
+ever used in the parent context.
+
+`tests/test_consolidation_routes.py` pins both halves: that a detached client
+survives outside an app context, and that an account-bound one does not.
+
 **Progress weighting sits between the two existing jobs.** `SiteProfile` treats
 the row as incidental and SocketIO as primary, because a probe takes seconds.
 `LogPull` inverts that, because a pull runs for hours and must survive a service
@@ -470,19 +505,65 @@ Deferred to phase 3: near misses, `/review` and command-palette integration.
 
 ---
 
-## 11. To verify on a live account
+## 11. Verified on live accounts (2026-12-10)
 
-Three assumptions carry real weight and none can be checked from the spec alone:
+### 11.1 `license_plan` — settled, and it is an object
 
-1. **Actual `license_plan` values** returned by `list_applications_v2()`. The
-   §5 limits table is keyed on them, and only the documentation's display names
-   are known. If the API returns opaque identifiers, `license.py` needs a
-   mapping and an explicit unknown-tier path.
-2. **That the four security sections are genuinely app-wide**, not silently
+Neither Swagger spec documents the field. Observed on a real account:
+
+```json
+"license_plan": {"name": "Advanced",
+                 "expiry": "2029-04-11T23:59:59Z",
+                 "expired_state": "Active"}
+```
+
+Three consequences, all now in the code:
+
+- **It is a dict, not a string.** Calling `.strip()` on it killed the first
+  live scan. `license.plan_name()` is the only thing allowed to read it.
+- **It is per application, not per account.** One account ran *Developer*,
+  *Advanced* and *Premium* across 17 applications. So a cluster is classified
+  against **its own** tier (`Cluster.tier`, from the merge key), never the
+  account's — `facts.account_tier` ignores unknown tiers when picking one, so
+  a single Premium application otherwise made the whole account read Premium
+  and would have judged a Developer cluster by Premium's limits.
+- **`Developer` is a real plan with no published limits.** It is read
+  successfully and mapped to `TIER_UNKNOWN` via `license.UNMODELLED_PLANS`,
+  and the report says "read but not modelled" rather than blaming missing
+  credentials.
+
+### 11.2 The v2 list answers 200 with an error document
+
+`GET /v2/waasapi/applications/` on an account with **no v2 credentials**
+returns `HTTP 200` and a body of `{"errors": [...]}` — not a 4xx. So
+`_make_request` reports success, `extract_app_list` finds no `results` key and
+yields `[]`, and a 30-application account scans as zero and renders as "no
+consolidation candidates were found".
+
+That is the worst failure this feature can have: indistinguishable from good
+news. Three guards now:
+
+- `list_applications_v2()` raises `WaasApiError` on any body without a
+  `results` key, so an error document can never pass as an empty account.
+- The scan only attempts v2 when `account.has_v2_credentials`, the gate
+  `profiler._v2_capable_accounts_for_user` uses, and otherwise lists via v4
+  (which works for every account but carries no `license_plan`).
+- An empty application list aborts the scan rather than producing a report,
+  because "we listed nothing" and "nothing is worth merging" are different
+  claims and the scan cannot tell which it has.
+
+A fourth, latent: the v2 list is paginated (`count` / `next`) and only the
+first page is fetched. `_warn_if_truncated` records it on the scan rather
+than letting a half-scanned account look complete. Following the pages is
+still to do.
+
+### 11.3 Still unverified
+
+1. **That the four security sections are genuinely app-wide**, not silently
    per-profile. Confident from the endpoint paths, but it decides
    blocker-versus-reconcilable for a whole row of §3.
-3. **That `app_profiles` host matching dispatches** the way §1.3 assumes. The
+2. **That `app_profiles` host matching dispatches** the way §1.3 assumes. The
    "differing stacks are reconcilable" claim rests on it entirely.
 
-Until these are checked, phase 1 should treat each unknown conservatively —
-unknown tier means no feasibility claim, not a permissive one.
+Both are treated conservatively until checked — unknown means no feasibility
+claim, not a permissive one.

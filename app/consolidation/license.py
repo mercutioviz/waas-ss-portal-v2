@@ -121,20 +121,74 @@ LIMIT_LABELS = {
 }
 
 
+#: Plan names the API really returns that have no published limits. They are
+#: read successfully and then deliberately not modelled — which is a
+#: different thing from "we could not read the plan", and the report says so.
+#: `Developer` is live on real accounts; the legacy-licence comparison page
+#: does not list it.
+UNMODELLED_PLANS = frozenset({'developer', 'trial', 'poc'})
+
+
+def plan_name(license_plan):
+    """Pull the plan name out of whatever ``license_plan`` turns out to be.
+
+    **The v2 API returns an object, not a string**, and nothing in either
+    Swagger spec documents the field at all — `list_applications_v2`'s own
+    docstring just lists the key. Observed live:
+
+        {"name": "Advanced",
+         "expiry": "2029-04-11T23:59:59Z",
+         "expired_state": "Active"}
+
+    This function exists so that one undocumented shape cannot crash a scan
+    again. Anything unrecognised yields ``''``, which `normalise_tier` turns
+    into `TIER_UNKNOWN` — never a guess.
+    """
+    if isinstance(license_plan, dict):
+        for key in ('name', 'plan_name', 'plan', 'display_name'):
+            value = license_plan.get(key)
+            if isinstance(value, str) and value.strip():
+                return value.strip()
+        return ''
+    if isinstance(license_plan, str):
+        return license_plan.strip()
+    return ''
+
+
+def plan_is_active(license_plan):
+    """Whether the plan reports itself as active, or ``None`` if not stated.
+
+    Observed values of ``expired_state``: ``"Active"``. A plan that has
+    lapsed should not have its limits quoted as though they still apply, so
+    the report surfaces this rather than silently assuming.
+    """
+    if not isinstance(license_plan, dict):
+        return None
+    state = license_plan.get('expired_state')
+    if not isinstance(state, str) or not state.strip():
+        return None
+    return state.strip().lower() == 'active'
+
+
 def normalise_tier(license_plan):
-    """Map a raw ``license_plan`` string onto a tier constant.
+    """Map a raw ``license_plan`` onto a tier constant.
+
+    Accepts the dict the v2 API actually returns, or a bare string.
 
     Matched on substrings rather than equality because the exact values the
-    v2 API returns are not documented, and the one thing worse than an
-    unknown tier is a *wrong* one — a mis-mapped plan would produce confident
+    API returns are undocumented, and the one thing worse than an unknown
+    tier is a *wrong* one — a mis-mapped plan would produce confident
     feasibility numbers against limits the customer does not have. Anything
     unrecognised returns `TIER_UNKNOWN`, which suppresses the claim entirely.
     """
-    if not license_plan or not isinstance(license_plan, str):
+    text = plan_name(license_plan).lower()
+    if not text:
         return TIER_UNKNOWN
 
-    text = license_plan.strip().lower()
-    if not text:
+    # Named plans we can read but have no limits for. Checked before the
+    # substring matches so a future "Developer Premium" cannot inherit
+    # Premium's numbers.
+    if text in UNMODELLED_PLANS:
         return TIER_UNKNOWN
 
     # Order matters: check the specific product names before "legacy", since a

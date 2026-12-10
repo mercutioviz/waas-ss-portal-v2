@@ -11,6 +11,7 @@ the most weight:
 Both failure modes are silent: the report still renders, it just quietly
 lies.
 """
+import dataclasses
 from datetime import datetime, timedelta, timezone
 
 from app.consolidation.facts import STACK_STALE_AFTER_DAYS
@@ -129,10 +130,27 @@ class TestUnassessableApps:
 
 
 class TestLimitationsAreGenerated:
-    def test_unknown_tier_is_explained_with_the_remedy(self):
-        text = ' '.join(build_report([make_facts('a', tier='mystery')]).limitations)
-        assert 'license tier could not be read' in text
-        assert 'v2 API' in text
+    def test_no_readable_plan_points_at_the_v2_credentials(self):
+        # The v4 list carries no license_plan at all, so nothing was read.
+        text = ' '.join(build_report([make_facts('a', tier='')]).limitations)
+        assert 'No licence plan could be read' in text
+        assert 'email and password' in text
+
+    def test_a_plan_we_read_but_do_not_model_says_so_instead(self):
+        # "Developer" is live on real accounts and has no published limits.
+        # Blaming missing credentials here would send the reader to add
+        # credentials they already have.
+        text = ' '.join(build_report([make_facts('a', tier='Developer')]).limitations)
+        assert 'Developer' in text
+        assert 'no published limits' in text
+        assert 'No licence plan could be read' not in text
+
+    def test_lapsed_licence_is_surfaced(self):
+        facts = [make_facts('a', tier='Advanced'), make_facts('b', tier='Advanced')]
+        facts[0] = dataclasses.replace(facts[0], license_plan_active=False)
+        text = ' '.join(build_report(facts).limitations)
+        assert 'not active' in text
+        assert 'a' in text
 
     def test_missing_profiles_are_distinguished_from_unidentified_ones(self):
         apps = [
@@ -181,6 +199,44 @@ class TestUnclustered:
     def test_clustered_apps_are_not_listed_as_unclustered(self):
         report = build_report(legacy_apps('abc', servers=(server('origin'),)))
         assert report.unclustered == []
+
+
+class TestClustersAreJudgedOnTheirOwnTier:
+    """Regression: a mixed-plan account classified clusters against the
+    wrong limits.
+
+    Observed live — one account runs Developer, Advanced and Premium across
+    its applications. `account_tier` ignores unknown tiers when picking the
+    account's, so a single Premium application made the whole account read
+    as Premium, and a cluster of Developer applications would then be
+    checked against Premium's limits and reported as mergeable on a tier
+    none of its members hold.
+    """
+
+    def test_unknown_plan_cluster_is_not_judged_by_a_sibling_tier(self):
+        apps = [
+            # Two Developer apps: readable plan, no published limits.
+            make_facts('dev-a', tier='Developer', servers=(server('origin-d'),)),
+            make_facts('dev-b', tier='Developer', servers=(server('origin-d'),)),
+            # One Premium app elsewhere, enough to set the account tier.
+            make_facts('prem', tier=TIER_PREMIUM, region='westus'),
+        ]
+        report = build_report(apps)
+        assert report.account_tier == TIER_PREMIUM
+
+        dev_cluster = next(c for s in report.sections for c in s.clusters
+                           if 'dev-a' in c.names)
+        assert dev_cluster.tier == TIER_UNKNOWN
+        # Must be "not evaluated", never a Premium pass.
+        assert report.section(SECTION_UNEVALUATED).clusters == [dev_cluster]
+        assert report.section(SECTION_NOW).clusters == []
+
+    def test_a_cluster_tier_matches_its_members(self):
+        apps = [make_facts(n, tier=TIER_LEGACY, servers=(server('origin'),))
+                for n in 'ab']
+        cluster = build_report(apps).section(SECTION_NOW).clusters[0]
+        assert cluster.tier == TIER_LEGACY
+        assert all(m.tier == TIER_LEGACY for m in cluster.members)
 
 
 class TestMixedTiers:
