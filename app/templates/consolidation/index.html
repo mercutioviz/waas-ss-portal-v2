@@ -1,0 +1,129 @@
+{% extends "base.html" %}
+{% from "macros/page.html" import breadcrumbs %}
+{% block title %}{{ _('Consolidation Advisor') }} — WaaS Portal{% endblock %}
+
+{% block breadcrumbs %}
+{{ breadcrumbs([
+    (_('Dashboard'), url_for('main.dashboard')),
+    (_('Consolidation Advisor'), None)
+]) }}
+{% endblock %}
+
+{% block content %}
+<div class="mt-4 mb-3">
+    <h2><i class="bi bi-intersect"></i> {{ _('Consolidation Advisor') }}</h2>
+    <p class="text-muted mb-0">
+        {{ _('Customers pay per WaaS application. This scans one account for applications
+             that could be merged into one — and says plainly which ones could not, and why.') }}
+    </p>
+</div>
+
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-play-circle"></i> {{ _('Run a scan') }}</div>
+    <div class="card-body">
+        {% if not accounts %}
+            <p class="text-muted mb-0">
+                {{ _('No WaaS accounts configured.') }}
+                <a href="{{ url_for('accounts.list_accounts') }}">{{ _('Add one') }}</a>.
+            </p>
+        {% else %}
+        <form method="POST" action="{{ url_for('consolidation.start_scan') }}" class="row g-2 align-items-end">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <div class="col-md-6">
+                <label for="account_id" class="form-label">{{ _('Account') }}</label>
+                <select class="form-select" id="account_id" name="account_id" required>
+                    {% for acct in accounts %}
+                    <option value="{{ acct.id }}"
+                        {% if selected_account and acct.id == selected_account.id %}selected{% endif %}>
+                        {{ acct.account_name }}{% if not acct.has_v2_credentials %} — {{ _('API key only') }}{% endif %}
+                    </option>
+                    {% endfor %}
+                </select>
+            </div>
+            <div class="col-md-auto">
+                <button type="submit" class="btn btn-primary">
+                    <i class="bi bi-search"></i> {{ _('Scan account') }}
+                </button>
+            </div>
+        </form>
+
+        <div class="alert alert-light border mt-3 mb-0 small">
+            <p class="mb-1">
+                <i class="bi bi-clock-history"></i>
+                {{ _('A scan makes roughly five API calls per application, so it takes
+                     minutes on a large account. It only reads — nothing is changed.') }}
+            </p>
+            <p class="mb-0">
+                <i class="bi bi-info-circle"></i>
+                {{ _('Accounts with an API key but no email/password cannot return
+                     license_plan, so feasibility against tier limits is left
+                     unevaluated rather than guessed.') }}
+            </p>
+        </div>
+        {% endif %}
+    </div>
+</div>
+
+<div class="card">
+    <div class="card-header d-flex justify-content-between align-items-center">
+        <span><i class="bi bi-clock-history"></i> {{ _('Recent scans') }}</span>
+        {% if selected_account %}
+        <a href="{{ url_for('consolidation.index') }}" class="btn btn-sm btn-outline-secondary">
+            {{ _('Show all accounts') }}
+        </a>
+        {% endif %}
+    </div>
+    {% if scans %}
+    <div class="table-responsive">
+        <table class="table table-hover mb-0 align-middle">
+            <thead>
+                <tr>
+                    <th>{{ _('Account') }}</th>
+                    <th>{{ _('Started') }}</th>
+                    <th>{{ _('Status') }}</th>
+                    <th class="text-end">{{ _('Applications') }}</th>
+                    <th class="text-end"></th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for scan in scans %}
+                <tr>
+                    <td>{{ scan.account.account_name if scan.account else _('(deleted)') }}</td>
+                    <td><span class="text-muted">{{ scan.created_at | datetime_format }}</span></td>
+                    <td>
+                        <span class="badge {{ status_badges.get(scan.status, 'bg-secondary') }}">{{ scan.status }}</span>
+                        {% if scan.status == 'error' and scan.error_message %}
+                        <div class="small text-danger">{{ scan.error_message | truncate(90) }}</div>
+                        {% endif %}
+                    </td>
+                    <td class="text-end">
+                        {% if scan.apps_total %}{{ scan.apps_scanned }} / {{ scan.apps_total }}{% else %}—{% endif %}
+                    </td>
+                    <td class="text-end">
+                        {% if scan.status == 'complete' %}
+                        <a href="{{ url_for('consolidation.report', scan_id=scan.id) }}"
+                           class="btn btn-sm btn-outline-primary">{{ _('Report') }}</a>
+                        {% elif scan.is_active %}
+                        <a href="{{ url_for('consolidation.watch_scan', scan_id=scan.id) }}"
+                           class="btn btn-sm btn-outline-info">{{ _('Watch') }}</a>
+                        {% endif %}
+                        {% if not scan.is_active %}
+                        <form method="POST" action="{{ url_for('consolidation.delete_scan', scan_id=scan.id) }}"
+                              class="d-inline" onsubmit="return confirm({{ _('Delete this scan?')|tojson }});">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <button type="submit" class="btn btn-sm btn-outline-danger">
+                                <i class="bi bi-trash"></i>
+                            </button>
+                        </form>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <div class="card-body text-muted">{{ _('No scans yet.') }}</div>
+    {% endif %}
+</div>
+{% endblock %}

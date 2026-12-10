@@ -19,7 +19,8 @@ from app.account_deletion import (
     delete_waas_account,
 )
 from app.models import (
-    AccountShare, AppTrafficSnapshot, AuditLog, ConfigSnapshot, FeatureApplication,
+    AccountShare, AppTrafficSnapshot, AuditLog, ConfigSnapshot, ConsolidationScan,
+    FeatureApplication,
     LogPull, ProxySession, ReportRun, ScheduledReport, SecurityMetricSnapshot,
     SiteProfile, TemplateApplication, TrafficComparison, User, WaasAccount,
 )
@@ -90,6 +91,9 @@ def _populate(account, user, snapshots=3):
                                target_url='https://a.example.com', session_id=f'sess-{account.id}',
                                status=SiteProfile.STATUS_COMPLETE))
     db.session.add(AppTrafficSnapshot(account_id=account.id, app_name='app1'))
+    db.session.add(ConsolidationScan(user_id=user.id, account_id=account.id,
+                                     session_id=f'consol-sess-{account.id}',
+                                     status=ConsolidationScan.STATUS_COMPLETE))
     for _i in range(snapshots):
         db.session.add(SecurityMetricSnapshot(account_id=account.id, app_id='app1',
                                               app_name='app1', quick_range='r_1h'))

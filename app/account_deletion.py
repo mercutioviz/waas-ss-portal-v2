@@ -41,9 +41,10 @@ from flask_babel import lazy_gettext as _l
 
 from app import db
 from app.models import (
-    AccountShare, AppTrafficSnapshot, ConfigSnapshot, FeatureApplication,
-    LogPull, ProxySession, ReportRun, ScheduledReport, SecurityMetricSnapshot,
-    SiteProfile, TemplateApplication, TrafficComparison, WaasAccount,
+    AccountShare, AppTrafficSnapshot, ConfigSnapshot, ConsolidationScan,
+    FeatureApplication, LogPull, ProxySession, ReportRun, ScheduledReport,
+    SecurityMetricSnapshot, SiteProfile, TemplateApplication,
+    TrafficComparison, WaasAccount,
 )
 
 logger = logging.getLogger(__name__)
@@ -70,6 +71,7 @@ CHILD_MODELS = [
     # enforces an order, and a comparison's windows are plain LogPull rows
     # carrying the same account_id, so they go with the line above.
     ('traffic_comparisons', TrafficComparison, _l('Traffic comparisons')),
+    ('consolidation_scans', ConsolidationScan, _l('Consolidation scans')),
 ]
 
 
@@ -131,6 +133,17 @@ def account_delete_blockers(account):
         blockers.append(_(
             '%(count)d site profile(s) are still running. Wait for them to finish.',
             count=active_profiles,
+        ))
+
+    active_scans = ConsolidationScan.query.filter(
+        ConsolidationScan.account_id == account.id,
+        ConsolidationScan.status.in_(ConsolidationScan.ACTIVE_STATUSES),
+    ).count()
+    if active_scans:
+        blockers.append(_(
+            '%(count)d consolidation scan(s) are still running. '
+            'Wait for them to finish.',
+            count=active_scans,
         ))
 
     return blockers

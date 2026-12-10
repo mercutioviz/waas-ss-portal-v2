@@ -266,6 +266,416 @@ def run_site_profile(app, profile_id: int, session_id: str, target_url: str) -> 
             clear_join_signal(session_id)
 
 
+#: Concurrent applications in flight during a consolidation scan. Pure
+#: network wait, and the portal runs a single gevent worker, so this costs no
+#: CPU — the same reasoning as app/overview_dashboard.py:POOL_SIZE.
+CONSOLIDATION_POOL_SIZE = 8
+
+#: Wall-clock ceiling for the per-application fan-out. Generous because the
+#: scan is a background job behind a progress page, not a request: nothing
+#: upstream is waiting on a socket. Applications not reached by the deadline
+#: are recorded as unassessed rather than dropped.
+CONSOLIDATION_BUDGET_SECONDS = 600.0
+
+#: Per-call timeout, so one hung application cannot eat the whole budget.
+CONSOLIDATION_REQUEST_TIMEOUT = 20.0
+
+
+class ClientLease:
+    """Hands out one `WaasClient` per concurrent greenlet, never two at once.
+
+    **`WaasClient` must not be shared between greenlets.** `_make_request`
+    mutates `self.session.headers` (`Authorization` for v4, `auth-api` for
+    v2) and `self.api_key`, and only then performs network I/O — which yields
+    under gevent. Two greenlets on one client can therefore interleave
+    between the header write and the send, and a request goes out with the
+    other's auth.
+
+    `app/overview_dashboard.py` avoids this by fanning out one greenlet per
+    *account*, so a client is only ever touched by one. This scan fans out
+    per *application within* one account, so it needs the explicit lease
+    instead: a fixed pool of clients, each borrowed by exactly one greenlet
+    at a time and returned afterwards.
+
+    The clients are built by the caller in the parent application context,
+    because `WaasClient.__init__` reads `current_app.config` and greenlets do
+    not inherit the Flask app context. `_make_request` itself needs no
+    context, so a client constructed outside is safe to use inside.
+    """
+
+    def __init__(self, clients):
+        import gevent.queue
+        if not clients:
+            raise ValueError('ClientLease needs at least one client')
+        self._free = gevent.queue.Queue()
+        self.size = len(clients)
+        for client in clients:
+            self._free.put(client)
+
+    def borrow(self):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _lease():
+            client = self._free.get()
+            try:
+                yield client
+            finally:
+                self._free.put(client)
+
+        return _lease()
+
+
+def _site_profiles_by_hostname(account_id):
+    """Map hostname -> most recent completed site profile for an account.
+
+    Loaded once here, in the parent application context, and passed down to
+    the fan-out as plain dicts. Querying from inside the greenlets would mean
+    one SQLAlchemy session per greenlet against SQLite, and would need an app
+    context down there that the greenlets do not have.
+    """
+    from urllib.parse import urlparse
+
+    from app.models import SiteProfile
+
+    profiles = (
+        SiteProfile.query
+        .filter_by(account_id=account_id, status=SiteProfile.STATUS_COMPLETE)
+        .order_by(SiteProfile.completed_at.desc())
+        .all()
+    )
+
+    by_host = {}
+    for row in profiles:
+        hostname = (urlparse(row.target_url).hostname or '').lower()
+        if hostname and hostname not in by_host:  # newest wins
+            by_host[hostname] = {
+                'completed_at': row.completed_at,
+                'profile': row.profile or {},
+            }
+    return by_host
+
+
+def _profile_for_app(export, profiles_by_host):
+    """Best stored site profile for an application, matched on its domains."""
+    from app.consolidation.facts import hostname_of, as_list
+
+    endpoints = (export or {}).get('endpoints') or {}
+    for domain in as_list(endpoints.get('domains')):
+        hostname = hostname_of(domain)
+        if hostname and hostname in profiles_by_host:
+            return profiles_by_host[hostname]
+    return None
+
+
+def _collect_one_app(lease, summary, profiles_by_host, into, on_done):
+    """Greenlet body: gather one application's facts.
+
+    Every call is independently guarded. A failure in a *blocking* source
+    (export, security, log servers) makes the application unassessable rather
+    than defaulted — see `app/consolidation/facts.py`. A failure in a
+    degrading source weakens ranking but still allows clustering.
+    """
+    from app.consolidation.facts import build_facts
+
+    name = (summary or {}).get('name')
+    if not name:
+        return
+
+    parts, errors = {}, {}
+
+    with lease.borrow() as client:
+        calls = (
+            ('export', lambda: client.get_application(name)),
+            ('security', lambda: client.get_security_config(name)),
+            ('log_servers', lambda: client.get_log_servers(name)),
+            ('certificates', lambda: client.list_certificates(name)),
+            ('traffic_rules', lambda: client.get_traffic_rules(name)),
+        )
+        for key, call in calls:
+            try:
+                parts[key] = call()
+            except WaasApiError as e:
+                errors[key] = str(e)
+            except Exception as e:  # noqa: BLE001 — one app must not kill the scan
+                logger.warning('consolidation: %s failed for app %s: %s', key, name, e)
+                errors[key] = str(e)
+
+    # get_security_config() swallows per-section errors and returns whatever
+    # it could read, so an empty dict means every section failed. Without
+    # this check that reads as "four sections, all None" — a default wearing
+    # a measurement's clothes, which is exactly what facts.py forbids.
+    if 'security' not in errors and not parts.get('security'):
+        errors['security'] = 'no security sections could be read'
+
+    into[name] = build_facts(
+        summary,
+        export=parts.get('export'),
+        security=parts.get('security'),
+        certificates=parts.get('certificates'),
+        log_servers=parts.get('log_servers'),
+        traffic_rules=parts.get('traffic_rules'),
+        site_profile=_profile_for_app(parts.get('export'), profiles_by_host),
+        errors=errors,
+    )
+    on_done(name)
+
+
+def run_consolidation_scan(app, scan_id: int, session_id: str) -> None:
+    """Greenlet body: scan one account for consolidation candidates.
+
+    Roughly five API calls per application, so ~300 on a 59-app account.
+    That is minutes of wall clock, which is why this is a background job and
+    why the finished report is persisted: reopening it must be a database
+    read, never a second pass over the API.
+
+    Auth is resolved here, in the parent application context, before any
+    fan-out. `list_applications_v2()` is a **v2** call that rewrites the
+    shared session's auth headers, so it must never run concurrently with the
+    v4 per-application calls — and `_ensure_auth`'s v2 token refresh reads
+    `current_app`, which would raise inside a context-free greenlet. Doing it
+    first makes both impossible.
+
+    All failure paths write a terminal status, so no row is left in
+    'scanning'.
+    """
+    from app.consolidation import clustering, report as report_builder
+    from app.models import ConsolidationScan, WaasAccount
+    from app.overview_dashboard import extract_app_list, run_in_pool
+    from app.socketio_events import clear_join_signal, pending_join
+
+    with app.app_context():
+        try:
+            pending_join(session_id).wait(timeout=10.0)
+        except Exception:  # pragma: no cover — defensive
+            pass
+
+        scan = db.session.get(ConsolidationScan, scan_id)
+        if scan is None:
+            logger.error('run_consolidation_scan: no ConsolidationScan id=%s', scan_id)
+            clear_join_signal(session_id)
+            return
+
+        def _emit(phase, **payload):
+            socketio.emit('consolidation_progress',
+                          {'phase': phase, **payload}, room=session_id)
+
+        try:
+            scan.status = ConsolidationScan.STATUS_SCANNING
+            db.session.commit()
+
+            account = db.session.get(WaasAccount, scan.account_id)
+            if account is None:
+                raise WaasApiError('Account no longer exists.')
+
+            _emit('started')
+
+            # --- Everything that needs the app context happens here --------
+            profiles_by_host = _site_profiles_by_hostname(account.id)
+
+            # One client per pool slot, built in this context. See ClientLease.
+            clients = [WaasClient.from_account(account)
+                       for _ in range(CONSOLIDATION_POOL_SIZE)]
+            for client in clients:
+                client.default_timeout = CONSOLIDATION_REQUEST_TIMEOUT
+            lease = ClientLease(clients)
+
+            # v2 call: run it alone, before the v4 fan-out, so the auth
+            # header swap cannot race. license_plan is only available here.
+            summaries = []
+            tier_source = 'v2'
+            try:
+                summaries = extract_app_list(clients[0].list_applications_v2())
+            except WaasApiError as e:
+                # An API-key-only account cannot make v2 calls at all. Fall
+                # back to the v4 list, which carries no license_plan — the
+                # report then makes no feasibility claim and says why.
+                logger.info('consolidation: v2 app list unavailable (%s); '
+                            'falling back to v4 without license data', e)
+                summaries = extract_app_list(clients[0].list_applications())
+                tier_source = 'v4'
+
+            scan.apps_total = len(summaries)
+            db.session.commit()
+            _emit('listed', total=len(summaries), tier_source=tier_source)
+
+            # --- Fan-out: no app context, no shared client ------------------
+            collected = {}
+            done = {'count': 0}
+
+            def _on_done(name):
+                done['count'] += 1
+                _emit('app_done', done=done['count'],
+                      total=len(summaries), app=name)
+
+            finished = run_in_pool(
+                [
+                    (lambda s=summary: _collect_one_app(
+                        lease, s, profiles_by_host, collected, _on_done))
+                    for summary in summaries
+                ],
+                CONSOLIDATION_BUDGET_SECONDS,
+                pool_size=CONSOLIDATION_POOL_SIZE,
+            )
+
+            # Applications the budget never reached are unassessed, not
+            # absent: silently omitting them would understate the account.
+            from app.consolidation.facts import build_facts
+            for summary in summaries:
+                name = (summary or {}).get('name')
+                if name and name not in collected:
+                    collected[name] = build_facts(
+                        summary,
+                        errors={'export': 'not reached before the scan deadline'},
+                    )
+
+            facts_list = [collected[key] for key in sorted(collected)]
+            clusters = clustering.build_clusters(facts_list)
+            built = report_builder.build_report(facts_list, clusters=clusters)
+
+            scan.apps_scanned = finished
+            scan.facts = [_facts_to_dict(f) for f in facts_list]
+            scan.result = _report_to_dict(built)
+            scan.status = ConsolidationScan.STATUS_COMPLETE
+            scan.completed_at = datetime.utcnow()
+            db.session.commit()
+
+            _emit('completed',
+                  redirect_url=f'/consolidation/{scan_id}/report',
+                  clusters=built.headline.clusters,
+                  apps_saved=built.headline.apps_saved_total)
+
+        except Exception as e:  # noqa: BLE001 — terminal-state guarantee
+            logger.error('run_consolidation_scan error: %s', traceback.format_exc())
+            scan = db.session.get(ConsolidationScan, scan_id)
+            if scan is not None:
+                scan.status = ConsolidationScan.STATUS_ERROR
+                scan.error_message = str(e)
+                scan.completed_at = datetime.utcnow()
+                db.session.commit()
+            _emit('error', reason=str(e))
+
+        finally:
+            clear_join_signal(session_id)
+
+
+def _facts_to_dict(facts):
+    """Serialise AppFacts for `ConsolidationScan.facts_data`.
+
+    Stored so a change to clustering or scoring can be replayed against a
+    captured real account without re-scanning it.
+    """
+    return {
+        'name': facts.name,
+        'app_id': facts.app_id,
+        'license_plan_raw': facts.license_plan_raw,
+        'tier': facts.tier,
+        'app_group': facts.app_group,
+        'domains': list(facts.domains),
+        'region_primary': facts.region_primary,
+        'region_secondary': facts.region_secondary,
+        'dedicated_ip': facts.dedicated_ip,
+        'tls': [list(pair) for pair in (facts.tls or ())] if facts.tls is not None else None,
+        'servers': [s.describe() for s in facts.servers],
+        'certificates': list(facts.certificates),
+        'log_servers': [s.describe() for s in facts.log_servers],
+        'traffic_rules_count': facts.traffic_rules_count,
+        'stack': list(facts.stack),
+        'stack_observed_at': (facts.stack_observed_at.isoformat()
+                              if facts.stack_observed_at else None),
+        'unassessed_reasons': list(facts.unassessed_reasons),
+        'degraded_reasons': list(facts.degraded_reasons),
+    }
+
+
+def _cluster_to_dict(cluster, account_tier):
+    from app.consolidation.report import tier_matrix, upgrade_note
+
+    return {
+        'names': list(cluster.names),
+        'size': cluster.size,
+        'apps_saved': cluster.apps_saved,
+        'over_envelope': cluster.over_envelope,
+        'merge_key': cluster.merge_key.describe(),
+        'demand': {
+            'apps': cluster.demand.apps,
+            'domains': cluster.demand.domains,
+            'backends': cluster.demand.backends,
+            'rules_needed': cluster.demand.rules_needed,
+            'origin_servers': cluster.demand.origin_servers,
+            'log_servers': cluster.demand.log_servers,
+        },
+        'tiers': [
+            {
+                'tier': row['tier'],
+                'label': row['label'],
+                'fits': row['feasibility'].fits,
+                'detail': row['feasibility'].describe(),
+            }
+            for row in tier_matrix(cluster)
+        ],
+        'upgrade': upgrade_note(cluster, account_tier),
+        'reconciliations': [
+            {'factor': v.factor, 'label': v.label, 'detail': v.detail}
+            for v in cluster.reconciliations()
+        ],
+        'unknowns': [
+            {'factor': v.factor, 'label': v.label, 'detail': v.detail}
+            for v in cluster.unknowns()
+        ],
+        'evidence': [
+            {
+                'a': a, 'b': b,
+                'factors': [
+                    {'factor': v.factor, 'label': v.label,
+                     'kind': v.kind, 'detail': v.detail}
+                    for v in verdicts if v.detail
+                ],
+            }
+            for a, b, verdicts in cluster.pairwise()
+        ],
+    }
+
+
+def _report_to_dict(built):
+    """Serialise a Report for `ConsolidationScan.result_data`."""
+    return {
+        'account_tier': built.account_tier,
+        'mixed_tiers': built.mixed_tiers,
+        'headline': {
+            'apps_total': built.headline.apps_total,
+            'apps_assessable': built.headline.apps_assessable,
+            'apps_unassessed': built.headline.apps_unassessed,
+            'clusters': built.headline.clusters,
+            'clusters_infeasible': built.headline.clusters_infeasible,
+            'apps_saved_now': built.headline.apps_saved_now,
+            'apps_saved_after_upgrade': built.headline.apps_saved_after_upgrade,
+            'apps_saved_total': built.headline.apps_saved_total,
+        },
+        'sections': [
+            {
+                'key': section.key,
+                'title': section.title,
+                'blurb': section.blurb,
+                'apps_saved': section.apps_saved,
+                'clusters': [_cluster_to_dict(c, built.account_tier)
+                             for c in section.clusters],
+            }
+            for section in built.sections
+        ],
+        'unassessed': [
+            {'name': f.name, 'reasons': list(f.unassessed_reasons)}
+            for f in built.unassessed
+        ],
+        'unclustered': [
+            {'name': f.name, 'domains': list(f.domains),
+             'servers': [s.describe() for s in f.servers]}
+            for f in built.unclustered
+        ],
+        'limitations': list(built.limitations),
+    }
+
+
 def run_site_profile_cleanup(app) -> int:
     """Delete SiteProfile rows older than SITE_PROFILE_RETENTION_DAYS.
 

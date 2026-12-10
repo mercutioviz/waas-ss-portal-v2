@@ -1,0 +1,313 @@
+{% extends "base.html" %}
+{% from "macros/page.html" import breadcrumbs %}
+{% block title %}{{ _('Consolidation report') }} — WaaS Portal{% endblock %}
+
+{% block breadcrumbs %}
+{{ breadcrumbs([
+    (_('Dashboard'), url_for('main.dashboard')),
+    (_('Consolidation Advisor'), url_for('consolidation.index', account_id=scan.account_id)),
+    (_('Report'), None)
+]) }}
+{% endblock %}
+
+{% macro kind_badge(kind) %}
+    {%- if kind == 'hard_blocker' %}<span class="badge bg-danger">{{ _('blocker') }}</span>
+    {%- elif kind == 'reconcilable' %}<span class="badge bg-warning text-dark">{{ _('reconcile') }}</span>
+    {%- elif kind == 'attractor' %}<span class="badge bg-success">{{ _('match') }}</span>
+    {%- elif kind == 'unknown' %}<span class="badge bg-secondary">{{ _('unknown') }}</span>
+    {%- else %}<span class="badge bg-light text-dark">{{ _('neutral') }}</span>
+    {%- endif %}
+{% endmacro %}
+
+{% macro cluster_card(cluster, loop_index, section_key) %}
+<div class="card mb-3">
+    <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+        <span>
+            <i class="bi bi-intersect"></i>
+            <strong>{{ cluster.size }} {{ _('applications') }} &rarr; 1</strong>
+            <span class="text-muted ms-2">{{ cluster.names | join(', ') }}</span>
+        </span>
+        {% if cluster.apps_saved %}
+        <span class="badge bg-primary">{{ _('saves %(n)d application licence(s)', n=cluster.apps_saved) }}</span>
+        {% endif %}
+    </div>
+    <div class="card-body">
+
+        {% if cluster.over_envelope %}
+        <div class="alert alert-secondary">
+            <i class="bi bi-exclamation-triangle"></i>
+            {{ _('Nothing blocks these applications from sharing one application, but the
+                 merged result exceeds the limits of every licence tier. Shown so the
+                 binding constraint is visible.') }}
+        </div>
+        {% endif %}
+
+        <div class="row g-3 mb-3">
+            <div class="col-md-7">
+                <table class="table table-sm mb-0">
+                    <tbody>
+                        <tr>
+                            <th class="w-50 fw-normal text-muted">{{ _('Domains on merged app') }}</th>
+                            <td>{{ cluster.demand.domains }}</td>
+                        </tr>
+                        <tr>
+                            <th class="fw-normal text-muted">{{ _('Distinct back ends') }}</th>
+                            <td>{{ cluster.demand.backends }}</td>
+                        </tr>
+                        <tr>
+                            <th class="fw-normal text-muted">{{ _('Routing rules needed') }}</th>
+                            <td>
+                                <strong>{{ cluster.demand.rules_needed }}</strong>
+                                {% if cluster.demand.rules_needed == 0 %}
+                                <span class="text-success small ms-1">
+                                    {{ _('— shared back end, so no routing rules and no upgrade') }}
+                                </span>
+                                {% endif %}
+                            </td>
+                        </tr>
+                        <tr>
+                            <th class="fw-normal text-muted">{{ _('Origin servers') }}</th>
+                            <td>{{ cluster.demand.origin_servers }}</td>
+                        </tr>
+                        <tr>
+                            <th class="fw-normal text-muted">{{ _('SIEM export targets') }}</th>
+                            <td>{{ cluster.demand.log_servers }}</td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+            <div class="col-md-5">
+                <table class="table table-sm mb-0">
+                    <thead><tr><th colspan="2" class="fw-normal text-muted">{{ _('Fits on') }}</th></tr></thead>
+                    <tbody>
+                        {% for row in cluster.tiers %}
+                        <tr>
+                            <th class="fw-normal">{{ tier_labels.get(row.tier, row.label) }}</th>
+                            <td>
+                                {% if row.fits is none %}
+                                    <span class="text-muted">{{ _('not evaluated') }}</span>
+                                {% elif row.fits %}
+                                    <i class="bi bi-check-circle-fill text-success"></i>
+                                {% else %}
+                                    <i class="bi bi-x-circle text-danger"></i>
+                                    <span class="small text-muted">{{ row.detail }}</span>
+                                {% endif %}
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+        </div>
+
+        {% if cluster.upgrade and cluster.upgrade.warning %}
+        <div class="alert alert-warning py-2">
+            <i class="bi bi-exclamation-triangle"></i> {{ cluster.upgrade.warning }}
+        </div>
+        {% endif %}
+
+        {% if cluster.reconciliations %}
+        <h6 class="mt-3">{{ _('Settings to reconcile before merging') }}</h6>
+        <ul class="small mb-0">
+            {% for item in cluster.reconciliations %}
+            <li><strong>{{ item.label }}</strong> — {{ item.detail }}</li>
+            {% endfor %}
+        </ul>
+        {% endif %}
+
+        {% if cluster.unknowns %}
+        <h6 class="mt-3">{{ _('Could not be read for this group') }}</h6>
+        <ul class="small text-muted mb-0">
+            {% for item in cluster.unknowns %}
+            <li><strong>{{ item.label }}</strong> — {{ item.detail }}</li>
+            {% endfor %}
+        </ul>
+        {% endif %}
+
+        <p class="text-muted small mt-3 mb-2">
+            <i class="bi bi-info-circle"></i>
+            {{ _('No blocker was detected among the factors readable through the API.
+                 That is not the same as "safe to merge" — see the limitations at the
+                 foot of this report.') }}
+        </p>
+
+        <a class="small" data-bs-toggle="collapse"
+           href="#evidence-{{ section_key }}-{{ loop_index }}" role="button">
+            <i class="bi bi-list-check"></i> {{ _('Show pairwise evidence') }}
+        </a>
+        <div class="collapse mt-2" id="evidence-{{ section_key }}-{{ loop_index }}">
+            {% for pair in cluster.evidence %}
+            <div class="border rounded p-2 mb-2">
+                <div class="fw-semibold small mb-1">{{ pair.a }} &harr; {{ pair.b }}</div>
+                <table class="table table-sm table-borderless mb-0 small">
+                    <tbody>
+                        {% for factor in pair.factors %}
+                        <tr>
+                            <td class="text-nowrap" style="width: 1%">{{ kind_badge(factor.kind) }}</td>
+                            <td class="text-nowrap text-muted" style="width: 1%">{{ factor.label }}</td>
+                            <td>{{ factor.detail }}</td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+            </div>
+            {% endfor %}
+        </div>
+    </div>
+</div>
+{% endmacro %}
+
+{% block content %}
+<div class="mt-4 mb-3 d-flex justify-content-between align-items-start flex-wrap gap-2">
+    <div>
+        <h2><i class="bi bi-intersect"></i> {{ _('Consolidation report') }}</h2>
+        <p class="text-muted mb-0">
+            {{ account.account_name if account else _('(deleted account)') }}
+            · {{ _('scanned') }} {{ scan.completed_at | datetime_format }}
+            {% if result.account_tier and result.account_tier != tier_unknown %}
+            · {{ _('licence') }} <span class="badge bg-light text-dark">{{ tier_labels.get(result.account_tier, result.account_tier) }}</span>
+            {% endif %}
+        </p>
+    </div>
+    <form method="POST" action="{{ url_for('consolidation.start_scan') }}">
+        <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+        <input type="hidden" name="account_id" value="{{ scan.account_id }}">
+        <button type="submit" class="btn btn-outline-secondary btn-sm">
+            <i class="bi bi-arrow-clockwise"></i> {{ _('Re-scan') }}
+        </button>
+    </form>
+</div>
+
+{% if result.mixed_tiers %}
+<div class="alert alert-warning">
+    <i class="bi bi-exclamation-triangle"></i>
+    {{ _('Applications on this account are on more than one licence tier, so no single
+         account tier can be reported. Applications on different tiers cannot be
+         merged with each other.') }}
+</div>
+{% endif %}
+
+<div class="row g-3 mb-4">
+    <div class="col-6 col-lg-3">
+        <div class="card h-100"><div class="card-body">
+            <div class="text-muted small">{{ _('Applications scanned') }}</div>
+            <div class="fs-3">{{ headline.apps_assessable }}</div>
+            {% if headline.apps_unassessed %}
+            <div class="small text-warning">
+                {{ _('%(n)d could not be assessed', n=headline.apps_unassessed) }}
+            </div>
+            {% endif %}
+        </div></div>
+    </div>
+    <div class="col-6 col-lg-3">
+        <div class="card h-100"><div class="card-body">
+            <div class="text-muted small">{{ _('Candidate groups') }}</div>
+            <div class="fs-3">{{ headline.clusters }}</div>
+        </div></div>
+    </div>
+    <div class="col-6 col-lg-3">
+        <div class="card h-100 border-success"><div class="card-body">
+            <div class="text-muted small">{{ _('Licences saved now') }}</div>
+            <div class="fs-3 text-success">{{ headline.apps_saved_now }}</div>
+            <div class="small text-muted">{{ _('no licence change needed') }}</div>
+        </div></div>
+    </div>
+    <div class="col-6 col-lg-3">
+        <div class="card h-100"><div class="card-body">
+            <div class="text-muted small">{{ _('Saved after upgrade') }}</div>
+            <div class="fs-3">{{ headline.apps_saved_after_upgrade }}</div>
+            <div class="small text-muted">{{ _('needs Advanced or Premium') }}</div>
+        </div></div>
+    </div>
+</div>
+
+{% if not actionable_sections and not infeasible_section %}
+<div class="alert alert-info">
+    <i class="bi bi-info-circle"></i>
+    {{ _('No consolidation candidates were found on this account. Every pair of
+         applications has at least one blocking difference — most often a different
+         deployment region, SIEM export target, or licence tier.') }}
+</div>
+{% endif %}
+
+{% for section in actionable_sections %}
+<div class="mb-4">
+    <h4 class="mb-1">{{ section.title }}</h4>
+    <p class="text-muted small">{{ section.blurb }}</p>
+    {% for cluster in section.clusters %}
+        {{ cluster_card(cluster, loop.index, section.key) }}
+    {% endfor %}
+</div>
+{% endfor %}
+
+{% if infeasible_section %}
+<div class="mb-4">
+    <h4 class="mb-1 text-muted">{{ infeasible_section.title }}</h4>
+    <p class="text-muted small">{{ infeasible_section.blurb }}</p>
+    {% for cluster in infeasible_section.clusters %}
+        {{ cluster_card(cluster, loop.index, 'infeasible') }}
+    {% endfor %}
+</div>
+{% endif %}
+
+{% if result.unassessed %}
+<div class="card mb-4 border-warning">
+    <div class="card-header">
+        <i class="bi bi-question-circle"></i> {{ _('Not assessed') }}
+        <span class="badge bg-warning text-dark ms-1">{{ result.unassessed | length }}</span>
+    </div>
+    <div class="card-body">
+        <p class="text-muted small">
+            {{ _('A required read failed for these applications, so they were excluded
+                 from every group above. They are not known to be incompatible — they
+                 are unknown.') }}
+        </p>
+        <table class="table table-sm table-hover mb-0">
+            <thead><tr><th>{{ _('Application') }}</th><th>{{ _('Why') }}</th></tr></thead>
+            <tbody>
+                {% for item in result.unassessed %}
+                <tr>
+                    <td><code>{{ item.name }}</code></td>
+                    <td class="small text-muted">{{ item.reasons | join('; ') }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endif %}
+
+{% if result.unclustered %}
+<div class="card mb-4">
+    <div class="card-header">
+        <i class="bi bi-dash-circle"></i> {{ _('No consolidation candidate') }}
+        <span class="badge bg-secondary ms-1">{{ result.unclustered | length }}</span>
+    </div>
+    <div class="table-responsive">
+        <table class="table table-sm table-hover mb-0">
+            <thead><tr><th>{{ _('Application') }}</th><th>{{ _('Domains') }}</th><th>{{ _('Back end') }}</th></tr></thead>
+            <tbody>
+                {% for item in result.unclustered %}
+                <tr>
+                    <td><code>{{ item.name }}</code></td>
+                    <td class="small">{{ item.domains | join(', ') or '—' }}</td>
+                    <td class="small text-muted">{{ item.servers | join(', ') or '—' }}</td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endif %}
+
+<div class="card mb-5">
+    <div class="card-header"><i class="bi bi-exclamation-circle"></i> {{ _('Limitations of this report') }}</div>
+    <div class="card-body">
+        <ul class="small mb-0">
+            {% for note in result.limitations %}
+            <li>{{ note }}</li>
+            {% endfor %}
+        </ul>
+    </div>
+</div>
+{% endblock %}

@@ -682,6 +682,23 @@ class WaasClient:
         """Get audit/system logs"""
         return self._make_request('GET', '/logs/audit/', params=params)
 
+    # === Log Servers (v4 — SIEM / syslog export targets) ===
+    def get_log_servers(self, app_id):
+        """List the SIEM/syslog export targets configured on an application.
+
+        Swagger: ``App | Log Servers``. Returns an array whose items are
+        either a ``SyslogExportServer`` (``name``, ``log_server_type``,
+        ``host``, ``port``, ``syslog_protocol``, the three ``is_export_*_logs``
+        flags, the ``*_format`` strings) or an ``EventhubExportLogServer``
+        (``policy_name``, ``service_bus_name``, ``event_hub_name``, no
+        host/port). Tell them apart by ``log_server_type``.
+
+        Used by the Consolidation Advisor: two applications shipping logs to
+        different destinations cannot be merged, because the export target is
+        a property of the application rather than of a domain or a route.
+        """
+        return self._make_request('GET', f'/applications/{app_id}/log_servers/')
+
     # === Reports (v2) ===
     def get_bandwidth_summary(self, quick_range='r_30d', app_ids=None):
         """Per-application bandwidth for the whole account in one v2 call.
@@ -839,6 +856,24 @@ class WaasClient:
     def update_proxy_settings(self, app_id, data):
         """Update reverse proxy settings"""
         return self._make_request('PUT', f'/applications/{app_id}/proxy/', data=data)
+
+    # === Traffic Rules (v4 — host/URL routing to a server set) ===
+    def get_traffic_rules(self, app_id):
+        """List the traffic (routing) rules configured on an application.
+
+        Swagger: ``App | Traffic Rules``. Each rule maps ``host_match`` +
+        ``url_match`` (plus an optional ``extended_match`` ordered by
+        ``extended_match_sequence``) onto a set of server IDs, so one
+        application can serve several hostnames from different back ends.
+
+        This is the primitive that makes consolidation possible, and it is
+        licensed: Legacy allows **zero** routing rules, Advanced 5, Premium
+        10. Reading the existing rules matters for two reasons — an app
+        already carrying rules has consolidation headroom spent, and an
+        account whose apps have none is one whose apps can only merge where
+        they already share a back end.
+        """
+        return self._make_request('GET', f'/applications/{app_id}/traffic_rules/')
 
     # === URL Access & Redirects ===
     def get_url_access_rules(self, app_id):

@@ -865,6 +865,102 @@ class SiteProfile(db.Model):
         }
 
 
+class ConsolidationScan(db.Model):
+    """One Consolidation Advisor run over a single WaaS account.
+
+    Mirrors `SiteProfile` rather than `LogPull`, and the difference is about
+    how long the work takes. A site profile is seconds, so its row is
+    incidental and SocketIO carries the experience. A log pull runs for hours
+    and must survive a service restart, so its row is the source of truth and
+    progress is written to it on a throttle. A consolidation scan is minutes:
+    the user may refresh or reconnect, but will not close the laptop and come
+    back tomorrow. So the **result** is durable here — reopening the report
+    is a database read, never a second pass over ~300 API calls — while
+    **progress** is SocketIO-only, with no throttled row writes.
+
+    `facts_data` is stored separately from `result_data` on purpose. The
+    facts are the expensive part (every API response, normalised); the result
+    is a pure function of them. Keeping both means a change to the clustering
+    or scoring rules can be replayed against a captured real account without
+    re-scanning it, which is the only practical way to tune this against
+    production data.
+    """
+    __tablename__ = 'consolidation_scans'
+
+    STATUS_PENDING = 'pending'
+    STATUS_SCANNING = 'scanning'
+    STATUS_COMPLETE = 'complete'
+    STATUS_ERROR = 'error'
+
+    #: Statuses from which no further work will happen.
+    TERMINAL_STATUSES = (STATUS_COMPLETE, STATUS_ERROR)
+    #: Statuses that still have a greenlet attached.
+    ACTIVE_STATUSES = (STATUS_PENDING, STATUS_SCANNING)
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='CASCADE'),
+                        nullable=False, index=True)
+    account_id = db.Column(db.Integer, db.ForeignKey('waas_accounts.id', ondelete='CASCADE'),
+                           nullable=False, index=True)
+    status = db.Column(db.String(20), nullable=False, default=STATUS_PENDING, index=True)
+    # UUID reused as the SocketIO room name, as SiteProfile does.
+    session_id = db.Column(db.String(36), unique=True, nullable=False, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    completed_at = db.Column(db.DateTime, nullable=True)
+    apps_scanned = db.Column(db.Integer, nullable=False, default=0)
+    apps_total = db.Column(db.Integer, nullable=False, default=0)
+    facts_data = db.Column(db.Text, nullable=True)   # JSON: per-app normalised facts
+    result_data = db.Column(db.Text, nullable=True)  # JSON: rendered report payload
+    error_message = db.Column(db.Text, nullable=True)
+
+    user = db.relationship('User', backref=db.backref('consolidation_scans', lazy='dynamic'))
+    account = db.relationship('WaasAccount',
+                              backref=db.backref('consolidation_scans', lazy='dynamic'))
+
+    def __repr__(self):
+        return f'<ConsolidationScan {self.id}: account={self.account_id} [{self.status}]>'
+
+    @property
+    def is_active(self):
+        return self.status in self.ACTIVE_STATUSES
+
+    @property
+    def facts(self):
+        """Deserialize facts_data JSON blob (None if unset)."""
+        if not self.facts_data:
+            return None
+        return json.loads(self.facts_data)
+
+    @facts.setter
+    def facts(self, value):
+        self.facts_data = json.dumps(value, default=str) if value is not None else None
+
+    @property
+    def result(self):
+        """Deserialize result_data JSON blob (None if unset)."""
+        if not self.result_data:
+            return None
+        return json.loads(self.result_data)
+
+    @result.setter
+    def result(self, value):
+        self.result_data = json.dumps(value, default=str) if value is not None else None
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'user_id': self.user_id,
+            'account_id': self.account_id,
+            'status': self.status,
+            'session_id': self.session_id,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'completed_at': self.completed_at.isoformat() if self.completed_at else None,
+            'apps_scanned': self.apps_scanned,
+            'apps_total': self.apps_total,
+            'error_message': self.error_message,
+        }
+
+
 class SecurityMetricSnapshot(db.Model):
     """Point-in-time snapshot of an app's WAF security metrics, captured
     periodically so the security dashboard can plot a persisted trend line

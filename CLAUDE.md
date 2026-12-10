@@ -126,6 +126,7 @@ Flask 3.1 / Python 3.13. Application factory in `app/__init__.py` → `create_ap
 | `search` | `/search` | Global search backing the command palette (goal 5) |
 | `traffic` | `/traffic` | Log pulls, cache/crawler/abuse analysis, robots.txt proposals |
 | `traffic_compare` | `/traffic/compare` | Before/after traffic comparison across a config change |
+| `consolidation` | `/consolidation` | Consolidation Advisor — finds apps on one account that could merge into one (`docs/CONSOLIDATION_ADVISOR.md`) |
 
 Note the registration order for the two traffic blueprints: `traffic` owns `/traffic`
 and `traffic_compare` owns the more specific `/traffic/compare`.
@@ -172,7 +173,29 @@ Two rules when touching probe code:
 - **v4 API (Swagger UI):** https://api.waas.barracudanetworks.com/v4/swagger/#/
 - **v2 API (Swagger UI):** https://api.waas.barracudanetworks.com/swagger/#/
 
-Consult these when adding new API integrations. Swagger UIs are JavaScript-rendered; underlying specs are not publicly accessible without auth, but all field names, types, and endpoint paths can be found there.
+Consult these when adding new API integrations.
+
+**The full OpenAPI spec is inlined in the Swagger UI page and needs no auth.**
+The pages are JavaScript-rendered, so `WebFetch` returns little of use — but the
+whole spec document is embedded in the HTML and can be fetched and grepped
+directly:
+
+```bash
+curl -s "https://api.waas.barracudanetworks.com/v4/swagger/?format=openapi" -o v4sw.html  # ~492 KB
+curl -s "https://api.waas.barracudanetworks.com/swagger/?format=openapi"    -o v2sw.html  # ~162 KB
+```
+
+Then read it as data: `'"tags": ["App | '` lists the endpoint groups,
+`'"/applications/{appName}/'` the paths, `'"SchemaName": {'` a schema's fields
+and enums. (`/v4/swagger.json` is a 404 — only the UI URL serves it.)
+
+This is the cheapest way to settle "does the API expose X", and far better than
+inferring from `app/waas_client.py`, which covers only the endpoints the portal
+happens to use. Designing the Consolidation Advisor this way turned up
+`/log_servers/`, `/traffic_rules/` and `/app_profiles/` in a single pass.
+
+Verified 2026-12-09. It depends on Barracuda continuing to inline the spec
+rather than loading it over XHR, so re-check before relying on it.
 
 ## WaaS API Integration (Dual Versions)
 

@@ -8,6 +8,42 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — Consolidation Advisor, phase 1 (2026-12-10)
+
+Customers pay per WaaS application. `/consolidation` scans one account for
+applications that could be merged into one, and says plainly which ones could
+not and why. Read-only; it produces a report, never a change. Design and the
+v4 API investigation behind it are in `docs/CONSOLIDATION_ADVISOR.md`.
+
+- **Two new v4 client methods.** `get_log_servers()` and `get_traffic_rules()`
+  (`App | Log Servers`, `App | Traffic Rules`). Both were found by extracting
+  the OpenAPI spec inlined in the Swagger UI page, which needs no auth —
+  `curl "https://api.waas.barracudanetworks.com/v4/swagger/?format=openapi"`.
+  Differing SIEM export targets are consequently a machine-checked blocker
+  rather than something a human had to remember to check.
+- **Three-way factor model** (`app/consolidation/compat.py`): hard blocker,
+  reconcilable, attractor. Two factors that look blocking turn out not to be —
+  distinct wildcard certificates coexist under SNI, and differing back-end
+  stacks are scopable per host via `app_profiles`. Two blockers nobody had
+  listed turn out to be hard: deployment region and dedicated IP.
+- **Licence feasibility arithmetic** (`app/consolidation/license.py`) against
+  Legacy / Advanced / Premium limits. The report separates savings available
+  **now** from savings that need an upgrade, because Legacy's zero routing
+  rules only block consolidation when the back ends differ — two apps already
+  sharing a back end merge on Legacy for free.
+- **Unknown is never permissive.** An account with no v2 credentials returns no
+  `license_plan`, so feasibility is reported as *not evaluated* rather than as
+  a pass or a failure. Applications whose export, security config or log-server
+  read failed are listed as unassessed and excluded from every candidate group.
+- `ConsolidationScan` model + migration `f91d3c7a0e52`; background scan with
+  SocketIO progress; ~210 new tests.
+
+**Known limitation:** three assumptions are still unverified against a live
+account — the real `license_plan` values, that the four security sections are
+app-wide, and that `app_profiles` host matching dispatches as its schema
+implies. Until checked, each is treated conservatively. See §11 of the design
+doc.
+
 ### Cutover — v2 is now the production portal (2026-11-20)
 
 v2 took over every portal hostname; v1 is archived and decommissioned. Full

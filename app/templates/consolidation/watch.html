@@ -1,0 +1,146 @@
+{% extends "base.html" %}
+{% from "macros/page.html" import breadcrumbs %}
+{% block title %}{{ _('Scanning') }} — WaaS Portal{% endblock %}
+
+{% block breadcrumbs %}
+{{ breadcrumbs([
+    (_('Dashboard'), url_for('main.dashboard')),
+    (_('Consolidation Advisor'), url_for('consolidation.index', account_id=scan.account_id)),
+    (_('Scanning'), None)
+]) }}
+{% endblock %}
+
+{% block content %}
+<div class="mt-4 mb-3">
+    <h2>
+        <i class="bi bi-intersect"></i> {{ _('Scanning') }}
+        <code class="fs-5">{{ scan.account.account_name if scan.account else '' }}</code>
+    </h2>
+</div>
+
+<div class="card">
+    <div class="card-body">
+        <div class="mb-3">
+            <div class="d-flex justify-content-between mb-1">
+                <span id="statusMessage">{{ _('Connecting...') }}</span>
+                <span id="progressCount" class="text-muted small"></span>
+            </div>
+            <div class="progress" style="height: 24px;">
+                <div class="progress-bar progress-bar-striped progress-bar-animated" id="progressBar"
+                     role="progressbar" style="width: 0%">0%</div>
+            </div>
+        </div>
+
+        <p class="text-muted small mb-2">
+            {{ _('Reading configuration, security settings, certificates, SIEM export
+                 targets and routing rules for each application. Read-only.') }}
+        </p>
+
+        <ul class="list-unstyled small text-muted mb-0" id="recentList"></ul>
+
+        <div id="failArea" class="d-none mt-4">
+            <hr>
+            <div class="alert alert-danger mb-3">
+                <i class="bi bi-x-circle"></i> <span id="failReason">{{ _('Scan failed.') }}</span>
+            </div>
+            <a href="{{ url_for('consolidation.index', account_id=scan.account_id) }}"
+               class="btn btn-secondary"><i class="bi bi-arrow-left"></i> {{ _('Back') }}</a>
+        </div>
+    </div>
+</div>
+{% endblock %}
+
+{% block extra_js %}
+<script src="https://cdn.socket.io/4.7.5/socket.io.min.js"></script>
+<script>
+(function() {
+    var sessionId = {{ session_id|tojson }};
+    var statusUrl = {{ url_for('consolidation.scan_status', scan_id=scan.id)|tojson }};
+    // Pinned to long polling for the same reason as the profiler watch page:
+    // the WebSocket-upgrade path stalls silently under
+    // Flask-SocketIO + gevent-websocket + nginx in this deployment.
+    var socket = io({transports: ['polling'], upgrade: false});
+
+    var bar = document.getElementById('progressBar');
+    var status = document.getElementById('statusMessage');
+    var count = document.getElementById('progressCount');
+    var recent = document.getElementById('recentList');
+
+    function joinRoom() {
+        socket.emit('join', {room: sessionId});
+        status.textContent = {{ _("Starting scan...")|tojson }};
+    }
+    socket.on('connect', joinRoom);
+    socket.io.on('reconnect', joinRoom);
+
+    function noteApp(name) {
+        var li = document.createElement('li');
+        li.textContent = '✓ ' + name;
+        recent.insertBefore(li, recent.firstChild);
+        while (recent.childElementCount > 6) recent.removeChild(recent.lastChild);
+    }
+
+    socket.on('consolidation_progress', function(data) {
+        if (data.phase === 'started') {
+            status.textContent = {{ _("Listing applications...")|tojson }};
+        } else if (data.phase === 'listed') {
+            status.textContent = {{ _("Reading application configuration...")|tojson }};
+            count.textContent = '0 / ' + data.total;
+            if (data.tier_source === 'v4') {
+                status.textContent += ' ' + {{ _("(no license data: account has no v2 credentials)")|tojson }};
+            }
+        } else if (data.phase === 'app_done') {
+            var pct = data.total ? Math.round((data.done / data.total) * 100) : 0;
+            bar.style.width = pct + '%';
+            bar.textContent = pct + '%';
+            count.textContent = data.done + ' / ' + data.total;
+            if (data.app) noteApp(data.app);
+        } else if (data.phase === 'completed') {
+            bar.classList.remove('progress-bar-animated');
+            bar.classList.add('bg-success');
+            bar.style.width = '100%';
+            bar.textContent = '100%';
+            status.textContent = {{ _("Complete — loading report...")|tojson }};
+            socket.disconnect();
+            window.location.href = data.redirect_url;
+        } else if (data.phase === 'error') {
+            bar.classList.remove('progress-bar-animated');
+            bar.classList.add('bg-danger');
+            status.textContent = {{ _("Failed")|tojson }};
+            document.getElementById('failArea').classList.remove('d-none');
+            document.getElementById('failReason').textContent =
+                data.reason || {{ _("Scan failed.")|tojson }};
+            socket.disconnect();
+        }
+    });
+
+    socket.on('connect_error', function() {
+        status.textContent = {{ _("Connection lost.")|tojson }};
+    });
+
+    // Belt-and-suspenders: poll in case SocketIO events are dropped (race
+    // with the room join, transient delivery failure). Same guard the
+    // profiler watch page uses.
+    var pollHandle = setInterval(function() {
+        fetch(statusUrl, {credentials: 'same-origin'})
+            .then(function(r) { return r.ok ? r.json() : null; })
+            .then(function(d) {
+                if (!d) return;
+                if (d.apps_total && count.textContent === '') {
+                    count.textContent = d.apps_scanned + ' / ' + d.apps_total;
+                }
+                if (d.status === 'complete' && d.redirect_url) {
+                    clearInterval(pollHandle);
+                    window.location.href = d.redirect_url;
+                } else if (d.status === 'error') {
+                    clearInterval(pollHandle);
+                    document.getElementById('failArea').classList.remove('d-none');
+                    document.getElementById('failReason').textContent =
+                        d.error_message || {{ _("Scan failed.")|tojson }};
+                }
+            })
+            .catch(function() { /* transient — the next poll retries */ });
+    }, 3000);
+})();
+</script>
+{% endblock %}
