@@ -8,8 +8,62 @@ from app.models import WaasAccount, AuditLog, AccountShare, User, get_user_accou
 from app.forms import WaasAccountForm, RotateApiKeyForm, ShareAccountForm
 from app.waas_client import WaasClient, WaasApiError
 from app import limiter
+from app import v2_scope
+from app.overview_dashboard import app_names, extract_app_list
 
 bp = Blueprint('accounts', __name__, url_prefix='/accounts')
+
+
+def _apply_v2_scope(account, client):
+    """Verify the account and record **which** WaaS account it addresses.
+
+    Returns ``(chosen, reason, description)``; ``chosen`` is None when nothing
+    could be established, in which case ``waas_account_id`` is left as it is.
+
+    Picking by position — what this used to do — records the wrong account on
+    any v2 login that carries more than one, and the v2 API reports the
+    mistake as an empty account rather than as an error. See `app/v2_scope.py`.
+    """
+    info = client.verify_account()
+    accounts_list = info.get('accounts') or []
+
+    expected = set()
+    if account.has_api_key:
+        try:
+            expected = set(app_names(extract_app_list(client.list_applications())))
+        except WaasApiError as exc:
+            # No cross-check available; v2_scope falls back to the login's
+            # own default, which is still better than position zero.
+            current_app.logger.warning(
+                f'v2 scope: could not list v4 applications for account '
+                f'{account.id}: {exc}')
+
+    def names_for(candidate_id):
+        token, _expiry = WaasClient.v2_login(
+            account.waas_email, account.waas_password, account_id=candidate_id)
+        listing = WaasClient(api_key=token).list_applications_v2()
+        return {row.get('name') for row in (listing.get('results') or [])
+                if row.get('name')}
+
+    chosen, reason = v2_scope.choose_account(
+        accounts_list,
+        current_account_idx=info.get('current_account_idx') or 0,
+        expected_names=expected or None,
+        names_for=names_for if expected else None,
+    )
+
+    if chosen:
+        new_id = str(chosen.get('id') or '')
+        if new_id and new_id != (account.waas_account_id or ''):
+            account.waas_account_id = new_id
+            # The cached token is scoped to the account we just stopped
+            # addressing. Keeping it would serve the old account's data.
+            account.v2_auth_token = None
+            account.v2_token_expiry = None
+
+    return chosen, reason, v2_scope.describe(
+        chosen, reason, expected_count=len(expected),
+        candidate_count=len(accounts_list))
 
 
 @bp.route('/')
@@ -74,14 +128,17 @@ def add_account():
             try:
                 # Login via v2 to get auth token, then verify
                 client = WaasClient.from_account(account)
-                account_info = client.verify_account()
-                accounts_list = account_info.get('accounts', [])
-                if accounts_list:
-                    account.waas_account_id = str(accounts_list[0].get('id', ''))
+                chosen, reason, scope_text = _apply_v2_scope(account, client)
                 account.last_verified = datetime.utcnow()
                 account.is_active = True
                 db.session.commit()
-                flash_msg = _('Account "%(name)s" added and verified successfully.', name=account.account_name)
+                if chosen:
+                    flash_msg = _('Account "%(name)s" added and verified. WaaS account: %(scope)s.',
+                                  name=account.account_name, scope=scope_text)
+                else:
+                    flash_msg = _('Account "%(name)s" added and verified, but its WaaS account '
+                                  'could not be identified: %(scope)s.',
+                                  name=account.account_name, scope=scope_text)
             except WaasApiError as e:
                 flash_msg = _('Account "%(name)s" added, but verification failed: %(error)s. You can retry later.', name=account.account_name, error=str(e))
         elif account.has_api_key:
@@ -192,16 +249,20 @@ def verify_account(account_id):
 
     try:
         client = WaasClient.from_account(account)
-        account_info = client.verify_account()
-        # v2 response: {"accounts": [{"id": ..., "name": ...}, ...], ...}
-        accounts_list = account_info.get('accounts', [])
-        if accounts_list:
-            account.waas_account_id = str(accounts_list[0].get('id', ''))
+        # v2 response: {"accounts": [{"id": ..., "name": ...}, ...],
+        #               "current_account_idx": N, ...}
+        chosen, reason, scope_text = _apply_v2_scope(account, client)
         account.last_verified = datetime.utcnow()
         account.is_active = True
         db.session.commit()
 
-        flash(_('Account "%(name)s" verified successfully.', name=account.account_name), 'success')
+        if chosen:
+            flash(_('Account "%(name)s" verified. WaaS account: %(scope)s.',
+                    name=account.account_name, scope=scope_text), 'success')
+        else:
+            flash(_('Account "%(name)s" verified, but its WaaS account could not be '
+                    'identified: %(scope)s.',
+                    name=account.account_name, scope=scope_text), 'warning')
     except WaasApiError as e:
         flash(_('Verification failed for "%(name)s": %(error)s', name=account.account_name, error=str(e)), 'danger')
 

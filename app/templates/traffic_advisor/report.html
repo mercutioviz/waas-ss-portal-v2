@@ -1,0 +1,224 @@
+{% extends "base.html" %}
+{% from "macros/page.html" import breadcrumbs %}
+{% block title %}{{ _('Traffic analysis candidates') }} — WaaS Portal{% endblock %}
+
+{% macro gb(value) %}{{ '%.1f'|format((value or 0) / 1073741824) }} GB{% endmacro %}
+
+{% macro signal_list(signals) %}
+<ul class="list-unstyled small mb-0">
+    {% for s in signals %}
+    <li>
+        <span class="badge bg-light text-dark border">{{ s.code }}</span>
+        {{ s.evidence }}
+        <span class="text-muted">→ {{ s.layer }}</span>
+    </li>
+    {% endfor %}
+</ul>
+{% endmacro %}
+
+{% macro cost_line(cost) %}
+<span class="text-muted small">
+    {{ _('pull:') }} {{ _('full') }} {{ cost.full_label }} / {{ gb(cost.full_bytes) }} ·
+    {{ _('sample') }} {{ cost.sample_label }}
+</span>
+{% endmacro %}
+
+{% block breadcrumbs %}
+{{ breadcrumbs([
+    (_('Dashboard'), url_for('main.dashboard')),
+    (_('Traffic Analysis Advisor'), url_for('traffic_advisor.index', account_id=scan.account_id)),
+    (_('Report'), None)
+]) }}
+{% endblock %}
+
+{% block content %}
+<div class="mt-4 mb-3">
+    <h2>
+        <i class="bi bi-binoculars"></i> {{ _('Traffic analysis candidates') }}
+        <code class="fs-5">{{ doc.account_name }}</code>
+    </h2>
+    <p class="text-muted mb-0">
+        {{ _('%(days)d-day window · scanned %(when)s', days=doc.window_days or 30,
+             when=scan.completed_at | datetime_format) }}
+    </p>
+</div>
+
+{# ---- headline ---- #}
+<div class="card mb-4">
+    <div class="card-body">
+        {% for line in doc.headline %}
+        <p class="{% if loop.first %}fs-5 mb-2{% else %}mb-1 text-muted{% endif %}">{{ line }}</p>
+        {% endfor %}
+    </div>
+</div>
+
+{# ---- the two rankings ---- #}
+{% if doc.summary.bytes_available %}
+<div class="card mb-4">
+    <div class="card-header">
+        <i class="bi bi-bar-chart-steps"></i> {{ _('Top by metered traffic') }}
+        <span class="text-muted small ms-2">
+            {{ _('bytes answer what costs money; requests answer what loads the origin') }}
+        </span>
+    </div>
+    <div class="card-body p-0">
+        <table class="table table-hover table-sm mb-0">
+            <thead>
+                <tr>
+                    <th>#</th>
+                    <th>{{ _('Application') }}</th>
+                    <th class="text-end">{{ _('Metered') }}</th>
+                    <th class="text-end">{{ _('Requests') }}</th>
+                    <th class="text-end">{{ _('Per request') }}</th>
+                    <th class="text-end">{{ _('Rank by requests') }}</th>
+                </tr>
+            </thead>
+            <tbody>
+                {% for name in doc.summary.top_by_bytes %}
+                {% for app in doc.apps if app.name == name %}
+                <tr>
+                    <td class="text-muted">{{ app.rank_bytes }}</td>
+                    <td><code>{{ app.name }}</code></td>
+                    <td class="text-end">{{ gb(app.metered_bytes) }}</td>
+                    <td class="text-end">{{ '{:,}'.format(app.requests or 0) }}</td>
+                    <td class="text-end text-muted">
+                        {% if app.derived.bytes_per_request %}
+                        {{ '{:,.0f}'.format(app.derived.bytes_per_request / 1024) }} KB
+                        {% else %}—{% endif %}
+                    </td>
+                    <td class="text-end">
+                        <span class="{% if app.rank_requests and app.rank_bytes and (app.rank_requests - app.rank_bytes) | abs > 5 %}fw-bold text-warning-emphasis{% else %}text-muted{% endif %}">
+                            #{{ app.rank_requests or '—' }}
+                        </span>
+                    </td>
+                </tr>
+                {% endfor %}
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endif %}
+
+{# ---- families ---- #}
+{% if doc.families %}
+<div class="card mb-4">
+    <div class="card-header">
+        <i class="bi bi-diagram-3"></i> {{ _('Families — one pull covers the group') }}
+        {% if doc.family_pulls_saved %}
+        <span class="badge bg-success ms-2">
+            {{ _('%(n)d pulls avoided', n=doc.family_pulls_saved) }}
+        </span>
+        {% endif %}
+    </div>
+    <div class="card-body">
+        <p class="small text-muted">
+            {{ _('These applications share a traffic signature, so one pull characterises
+                 the group and one remedy applies to all of it. Reporting them separately
+                 would overstate the work by the size of the family.') }}
+        </p>
+        {% for fam in doc.families %}
+        <div class="border rounded p-3 mb-3">
+            <div class="d-flex justify-content-between align-items-start">
+                <div>
+                    <strong>{{ _('%(n)d applications', n=fam.size) }}</strong> ·
+                    <span class="text-muted">{{ fam.description }}</span>
+                    <div class="small text-muted">
+                        {{ '{:,}'.format(fam.total_requests) }} {{ _('requests') }}
+                        {% if doc.summary.bytes_available %} · {{ gb(fam.total_bytes) }}{% endif %}
+                        {% if fam.total_crawler %} · {{ '{:,}'.format(fam.total_crawler) }} {{ _('crawler') }}{% endif %}
+                    </div>
+                </div>
+                <div class="text-end">
+                    <div class="small">{{ _('Pull') }} <code>{{ fam.representative }}</code></div>
+                    {{ cost_line(fam.cost) }}
+                </div>
+            </div>
+            {% if fam.signals %}
+            <div class="mt-2">{{ signal_list(fam.signals) }}</div>
+            {% endif %}
+            <details class="mt-2">
+                <summary class="small text-muted">{{ _('Members') }}</summary>
+                <ul class="small mb-0 mt-2">
+                    {% for member in fam.members %}
+                    <li>
+                        <code>{{ member.name }}</code>
+                        <span class="text-muted">
+                            {{ '{:,}'.format(member.requests or 0) }} {{ _('req') }}
+                            {% if doc.summary.bytes_available %} · {{ gb(member.metered_bytes) }}{% endif %}
+                        </span>
+                        {% if member.family_representative %}
+                        <span class="badge bg-primary">{{ _('representative') }}</span>
+                        {% endif %}
+                    </li>
+                    {% endfor %}
+                </ul>
+            </details>
+        </div>
+        {% endfor %}
+    </div>
+</div>
+{% endif %}
+
+{# ---- tiers ---- #}
+{% for section in doc.tiers if section.apps %}
+<div class="card mb-3">
+    <div class="card-header">
+        <span class="badge {{ tier_badges.get(section.tier, 'bg-secondary') }}">{{ section.title }}</span>
+        <span class="ms-2">{{ section.apps | length }}</span>
+        <div class="small text-muted mt-1">{{ section.blurb }}</div>
+    </div>
+    <div class="card-body p-0">
+        <table class="table table-hover table-sm mb-0">
+            <tbody>
+                {% for app in section.apps %}
+                <tr>
+                    <td>
+                        <code>{{ app.name }}</code>
+                        {% if app.family is defined and not app.family_representative %}
+                        <span class="badge bg-light text-dark border"
+                              title="{{ _('Covered by a family above') }}">{{ _('in family') }}</span>
+                        {% endif %}
+                        {% if app.signals %}
+                        <div class="mt-1">{{ signal_list(app.signals) }}</div>
+                        {% endif %}
+                        {% if app.error %}
+                        <div class="small text-danger">{{ app.error }}</div>
+                        {% endif %}
+                    </td>
+                    <td class="text-end" style="white-space: nowrap;">
+                        <div>{{ '{:,}'.format(app.requests or 0) }} {{ _('req') }}</div>
+                        {% if doc.summary.bytes_available %}
+                        <div class="text-muted small">{{ gb(app.metered_bytes) }}</div>
+                        {% endif %}
+                        {% if section.tier in ('analyze-now', 'analyze-sampled') %}
+                        <div>{{ cost_line(app.cost) }}</div>
+                        {% endif %}
+                    </td>
+                </tr>
+                {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endfor %}
+
+{# ---- limitations ---- #}
+<div class="card mb-4 border-warning">
+    <div class="card-header bg-warning-subtle">
+        <i class="bi bi-exclamation-triangle"></i> {{ _('What this scan could not see') }}
+    </div>
+    <div class="card-body">
+        <ul class="small mb-0">
+            {% for item in doc.limitations %}
+            <li class="mb-1">{{ item }}</li>
+            {% endfor %}
+        </ul>
+    </div>
+</div>
+
+<a href="{{ url_for('traffic_advisor.index', account_id=scan.account_id) }}"
+   class="btn btn-secondary mb-4">
+    <i class="bi bi-arrow-left"></i> {{ _('Back') }}
+</a>
+{% endblock %}

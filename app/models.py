@@ -961,6 +961,103 @@ class ConsolidationScan(db.Model):
         }
 
 
+class TrafficAdvisorScan(db.Model):
+    """One Traffic Analysis Advisor run over a single WaaS account.
+
+    Weighted like `ConsolidationScan` and for the same reason: a scan is
+    roughly `apps + 7 x apps-above-floor` exact log counts — ~380 calls and
+    five minutes on a 95-application account — so the user may refresh or
+    reconnect but will not close the laptop. The **result** is durable, so
+    reopening the report is a database read; **progress** is SocketIO-only.
+
+    `facts_data` holds the raw per-application measures and `result_data` the
+    scored report. Keeping them apart is what makes the scoring and clustering
+    rules tunable against a captured production account without re-running the
+    API calls — the floors, the share thresholds and the family signature were
+    all settled that way, by replaying one capture.
+    """
+    __tablename__ = 'traffic_advisor_scans'
+
+    STATUS_PENDING = 'pending'
+    STATUS_SCANNING = 'scanning'
+    STATUS_COMPLETE = 'complete'
+    STATUS_ERROR = 'error'
+
+    TERMINAL_STATUSES = (STATUS_COMPLETE, STATUS_ERROR)
+    ACTIVE_STATUSES = (STATUS_PENDING, STATUS_SCANNING)
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='CASCADE'),
+                        nullable=False, index=True)
+    account_id = db.Column(db.Integer, db.ForeignKey('waas_accounts.id', ondelete='CASCADE'),
+                           nullable=False, index=True)
+    status = db.Column(db.String(20), nullable=False, default=STATUS_PENDING, index=True)
+    session_id = db.Column(db.String(36), unique=True, nullable=False, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+    completed_at = db.Column(db.DateTime, nullable=True)
+    window_days = db.Column(db.Integer, nullable=False, default=30)
+    #: Progress counters. `counts_done` is in API calls rather than
+    #: applications because the two stages cost different amounts per app,
+    #: so an app-based bar would stall visibly partway through.
+    apps_total = db.Column(db.Integer, nullable=False, default=0)
+    counts_done = db.Column(db.Integer, nullable=False, default=0)
+    counts_total = db.Column(db.Integer, nullable=False, default=0)
+    #: False when the v2 bandwidth report was unavailable for this account —
+    #: which is a different claim from the account having no traffic, and
+    #: changes which floor the scan was able to apply.
+    bytes_available = db.Column(db.Boolean, nullable=False, default=False)
+    facts_data = db.Column(db.Text, nullable=True)
+    result_data = db.Column(db.Text, nullable=True)
+    error_message = db.Column(db.Text, nullable=True)
+
+    user = db.relationship('User', backref=db.backref('traffic_advisor_scans', lazy='dynamic'))
+    account = db.relationship('WaasAccount',
+                              backref=db.backref('traffic_advisor_scans', lazy='dynamic'))
+
+    def __repr__(self):
+        return f'<TrafficAdvisorScan {self.id}: account={self.account_id} [{self.status}]>'
+
+    @property
+    def is_active(self):
+        return self.status in self.ACTIVE_STATUSES
+
+    @property
+    def facts(self):
+        if not self.facts_data:
+            return None
+        return json.loads(self.facts_data)
+
+    @facts.setter
+    def facts(self, value):
+        self.facts_data = json.dumps(value, default=str) if value is not None else None
+
+    @property
+    def result(self):
+        if not self.result_data:
+            return None
+        return json.loads(self.result_data)
+
+    @result.setter
+    def result(self, value):
+        self.result_data = json.dumps(value, default=str) if value is not None else None
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'account_id': self.account_id,
+            'status': self.status,
+            'session_id': self.session_id,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'completed_at': self.completed_at.isoformat() if self.completed_at else None,
+            'window_days': self.window_days,
+            'apps_total': self.apps_total,
+            'counts_done': self.counts_done,
+            'counts_total': self.counts_total,
+            'bytes_available': self.bytes_available,
+            'error_message': self.error_message,
+        }
+
+
 class SecurityMetricSnapshot(db.Model):
     """Point-in-time snapshot of an app's WAF security metrics, captured
     periodically so the security dashboard can plot a persisted trend line
