@@ -44,7 +44,7 @@ from app.models import (
     AccountShare, AppTrafficSnapshot, ConfigSnapshot, ConsolidationScan,
     FeatureApplication, LogPull, ProxySession, ReportRun, ScheduledReport,
     SecurityMetricSnapshot, SiteProfile, TemplateApplication,
-    TrafficComparison, WaasAccount,
+    TrafficAdvisorScan, TrafficComparison, WaasAccount,
 )
 
 logger = logging.getLogger(__name__)
@@ -72,6 +72,7 @@ CHILD_MODELS = [
     # carrying the same account_id, so they go with the line above.
     ('traffic_comparisons', TrafficComparison, _l('Traffic comparisons')),
     ('consolidation_scans', ConsolidationScan, _l('Consolidation scans')),
+    ('traffic_advisor_scans', TrafficAdvisorScan, _l('Traffic advisor scans')),
 ]
 
 
@@ -144,6 +145,17 @@ def account_delete_blockers(account):
             '%(count)d consolidation scan(s) are still running. '
             'Wait for them to finish.',
             count=active_scans,
+        ))
+
+    active_advisor = TrafficAdvisorScan.query.filter(
+        TrafficAdvisorScan.account_id == account.id,
+        TrafficAdvisorScan.status.in_(TrafficAdvisorScan.ACTIVE_STATUSES),
+    ).count()
+    if active_advisor:
+        blockers.append(_(
+            '%(count)d traffic advisor scan(s) are still running. '
+            'Wait for them to finish.',
+            count=active_advisor,
         ))
 
     return blockers

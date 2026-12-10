@@ -1,0 +1,138 @@
+{% extends "base.html" %}
+{% from "macros/page.html" import breadcrumbs %}
+{% block title %}{{ _('Traffic Analysis Advisor') }} — WaaS Portal{% endblock %}
+
+{% block breadcrumbs %}
+{{ breadcrumbs([
+    (_('Dashboard'), url_for('main.dashboard')),
+    (_('Traffic Analysis Advisor'), None)
+]) }}
+{% endblock %}
+
+{% block content %}
+<div class="mt-4 mb-3 d-flex justify-content-between align-items-start">
+    <div>
+        <h2><i class="bi bi-binoculars"></i> {{ _('Traffic Analysis Advisor') }}</h2>
+        <p class="text-muted mb-0">
+            {{ _('A log pull costs hours and only one runs at a time. This works out
+                 which of an account\'s applications one is worth running on, from
+                 exact log counts and the bandwidth report — without pulling a row.') }}
+        </p>
+    </div>
+</div>
+
+<div class="row g-4">
+    <div class="col-lg-5">
+        <div class="card">
+            <div class="card-header"><i class="bi bi-play-circle"></i> {{ _('New scan') }}</div>
+            <div class="card-body">
+                {% if accounts %}
+                <form method="POST" action="{{ url_for('traffic_advisor.start_scan') }}">
+                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                    <div class="mb-3">
+                        <label for="accountSelect" class="form-label">{{ _('WaaS account') }}</label>
+                        <select class="form-select" id="accountSelect" name="account_id" required>
+                            {% for acc in accounts %}
+                            <option value="{{ acc.id }}"
+                                {% if default_account and acc.id == default_account.id %}selected{% endif %}>
+                                {{ acc.account_name }}
+                            </option>
+                            {% endfor %}
+                        </select>
+                    </div>
+                    <button type="submit" class="btn btn-primary">
+                        <i class="bi bi-search"></i> {{ _('Scan account') }}
+                    </button>
+                </form>
+
+                <hr>
+                <h6 class="text-muted">{{ _('What this does') }}</h6>
+                <ul class="small text-muted mb-0">
+                    <li>{{ _('Counts %(days)d days of access logs per application — exact, not sampled.', days=window_days) }}</li>
+                    <li>{{ _('Reads the account bandwidth report once, where one is available.') }}</li>
+                    <li>{{ _('Measures composition only for applications over %(req)s requests or %(gb)s GB, to keep the scan affordable.', req='{:,}'.format(floor_requests), gb=floor_gb) }}</li>
+                    <li><strong>{{ _('Read-only.') }}</strong> {{ _('Nothing is changed on the account, and no customer origin is contacted.') }}</li>
+                    <li>{{ _('Takes a few minutes on a large account.') }}</li>
+                </ul>
+                {% else %}
+                <p class="text-muted mb-0">
+                    {{ _('No WaaS accounts yet.') }}
+                    <a href="{{ url_for('accounts.add_account') }}">{{ _('Add one') }}</a>.
+                </p>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+
+    <div class="col-lg-7">
+        <div class="card">
+            <div class="card-header d-flex justify-content-between align-items-center">
+                <span><i class="bi bi-clock-history"></i> {{ _('Recent scans') }}</span>
+                {% if selected_account %}
+                <a class="btn btn-sm btn-outline-secondary"
+                   href="{{ url_for('traffic_advisor.index', account_id='all') }}">
+                    {{ _('Show all accounts') }}
+                </a>
+                {% endif %}
+            </div>
+            <div class="card-body p-0">
+                {% if scans %}
+                <table class="table table-hover mb-0">
+                    <thead>
+                        <tr>
+                            <th>{{ _('Account') }}</th>
+                            <th>{{ _('Started') }}</th>
+                            <th>{{ _('Apps') }}</th>
+                            <th>{{ _('Status') }}</th>
+                            <th></th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        {% for scan in scans %}
+                        <tr>
+                            <td>{{ scan.account.account_name if scan.account else '—' }}</td>
+                            <td class="small text-muted">{{ scan.created_at | datetime_format }}</td>
+                            <td>{{ scan.apps_total or '—' }}</td>
+                            <td>
+                                <span class="badge {{ status_badges.get(scan.status, 'bg-secondary') }}">
+                                    {{ scan.status }}
+                                </span>
+                                {% if scan.status == 'complete' and not scan.bytes_available %}
+                                <span class="badge bg-light text-dark border"
+                                      title="{{ _('No bandwidth data for this account — request counts only') }}">
+                                    {{ _('counts only') }}
+                                </span>
+                                {% endif %}
+                            </td>
+                            <td class="text-end">
+                                {% if scan.status == 'complete' %}
+                                <a class="btn btn-sm btn-outline-primary"
+                                   href="{{ url_for('traffic_advisor.report', scan_id=scan.id) }}">
+                                    {{ _('Report') }}
+                                </a>
+                                {% elif scan.is_active %}
+                                <a class="btn btn-sm btn-outline-info"
+                                   href="{{ url_for('traffic_advisor.watch_scan', scan_id=scan.id) }}">
+                                    {{ _('Watch') }}
+                                </a>
+                                {% endif %}
+                                <form method="POST" class="d-inline"
+                                      action="{{ url_for('traffic_advisor.delete_scan', scan_id=scan.id) }}">
+                                    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                                    <button class="btn btn-sm btn-outline-danger" type="submit">
+                                        <i class="bi bi-trash"></i>
+                                    </button>
+                                </form>
+                            </td>
+                        </tr>
+                        {% endfor %}
+                    </tbody>
+                </table>
+                {% else %}
+                <p class="text-muted p-3 mb-0">{{ _('No scans yet.') }}</p>
+                {% endif %}
+            </div>
+        </div>
+    </div>
+</div>
+{% endblock %}

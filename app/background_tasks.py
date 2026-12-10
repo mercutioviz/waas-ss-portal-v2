@@ -1728,3 +1728,246 @@ def _reap_old_comparisons(app, cutoff):
         db.session.delete(pull)
 
     return {'count': len(due), 'freed': freed, 'orphans': len(orphans)}
+
+
+# ---------------------------------------------------------------------------
+# Traffic Analysis Advisor
+# ---------------------------------------------------------------------------
+
+#: Concurrent counts in flight. Measured: a single count is 0.2-0.9s, but
+#: eight at once against one account drove every call into a 30s read timeout
+#: with urllib3 retrying underneath. Four completed cleanly. Concurrency, not
+#: window width, is the binding constraint here.
+ADVISOR_POOL_SIZE = 4
+
+#: Per-count ceiling. Generous because cost scales with *matched rows*, not
+#: with the window: a filter matching 40.9M rows measured 83s against 0.3s for
+#: a small one. A short timeout would fail exactly the largest applications,
+#: which are the ones worth assessing.
+ADVISOR_REQUEST_TIMEOUT = 120
+
+#: Clients in the lease pool. One per concurrent greenlet; see ClientLease.
+ADVISOR_CLIENT_POOL = ADVISOR_POOL_SIZE
+
+#: Wall-clock ceiling for each stage. A 95-application account measured ~14s
+#: for the volume stage and ~270s for the signal stage, so these leave room
+#: for a slower account without letting a wedged scan run forever. Exceeding
+#: one keeps whatever finished and reports the rest as unassessed.
+ADVISOR_VOLUME_BUDGET = 600.0
+ADVISOR_SIGNAL_BUDGET = 1800.0
+
+
+def _advisor_count(client, app_name, window, filter_fields, tries=2):
+    """One exact count. Returns `(value, error)` — never raises.
+
+    A failure on one application must not cost the rest of the account their
+    numbers, so errors are recorded per call and the scan reports them as
+    unassessed rather than as zero.
+    """
+    import gevent
+
+    last = None
+    for attempt in range(tries):
+        try:
+            result = client.get_logs(
+                app_name, filter_fields=filter_fields, page=1, items_per_page=1,
+                from_epoch=window[0], to_epoch=window[1],
+                timeout=ADVISOR_REQUEST_TIMEOUT,
+            )
+            return result.get('count') or 0, None
+        except WaasApiError as exc:
+            last = exc
+            if attempt < tries - 1:
+                gevent.sleep(2.0 * (attempt + 1))
+    return None, str(last)[:255]
+
+
+def _advisor_bandwidth(account, app_names):
+    """Per-app metered bytes and attack share, or `({}, reason)`.
+
+    One call for the whole account — the only per-application traffic figure
+    the API exposes anywhere. Returns a reason rather than an empty success
+    when it is unavailable, because "no bandwidth data" and "no traffic" are
+    different claims and the report has to say which it has.
+    """
+    from app import traffic_hints
+
+    if not account.has_v2_credentials:
+        return {}, 'account has no v2 credentials'
+
+    client = WaasClient.from_account(account)
+    try:
+        measured, upstream = traffic_hints.fetch_bandwidth_report(client, account)
+    except WaasApiError as exc:
+        return {}, str(exc)[:160]
+
+    if not measured:
+        return {}, 'the bandwidth report returned no rows'
+
+    # The v2 report family takes no account parameter: it describes whichever
+    # account the v2 login resolves to. With the scoping fix that is normally
+    # the right one, but nothing in the response proves it, so the overlap
+    # test still runs before a single byte is attributed to these apps.
+    if not traffic_hints.scope_matches(measured, app_names):
+        return {}, (f'the bandwidth report describes a different account'
+                    f'{" (" + upstream + ")" if upstream else ""} — '
+                    f'none of its applications match this one')
+    return measured, None
+
+
+def run_traffic_advisor_scan(app, scan_id: int, session_id: str) -> None:
+    """Greenlet body: work out which of an account's applications are worth
+    pointing a log pull at.
+
+    Two stages, because the second costs seven times the first per app:
+
+        stage 1   one volume count per application
+        stage 2   seven signal counts per application above the size floor
+
+    Gating stage 2 on the floor is the whole economy of the scan. An
+    application with 1,200 requests in 30 days cannot support a finding
+    whatever its composition is, so asking about its composition is wasted.
+
+    Auth is resolved in the parent app context before any fan-out, and the
+    fan-out clients are detached from their account: `_ensure_auth` reaches
+    for `current_app.config` through the account's encrypted properties, and
+    greenlets do not inherit the Flask app context.
+    """
+    import time as _time
+
+    from app.models import TrafficAdvisorScan, WaasAccount
+    from app.overview_dashboard import app_names, extract_app_list, run_in_pool
+    from app.socketio_events import clear_join_signal, pending_join
+    from app.traffic_advisor import report as report_builder
+    from app.traffic_advisor import signals as sig
+
+    with app.app_context():
+        try:
+            pending_join(session_id).wait(timeout=10.0)
+        except Exception:  # pragma: no cover — defensive
+            pass
+
+        scan = db.session.get(TrafficAdvisorScan, scan_id)
+        if scan is None:
+            logger.error('run_traffic_advisor_scan: no scan id=%s', scan_id)
+            clear_join_signal(session_id)
+            return
+
+        def _emit(phase, **payload):
+            socketio.emit('advisor_progress', {'phase': phase, **payload},
+                          room=session_id)
+
+        try:
+            scan.status = TrafficAdvisorScan.STATUS_SCANNING
+            db.session.commit()
+
+            account = db.session.get(WaasAccount, scan.account_id)
+            if account is None:
+                raise WaasApiError('Account no longer exists.')
+
+            _emit('started')
+
+            now = int(_time.time())
+            window = (now - scan.window_days * 86400, now)
+
+            # --- listing and bandwidth: parent context, before fan-out -----
+            lister = WaasClient.from_account(account)
+            names = app_names(extract_app_list(lister.list_applications()))
+            if not names:
+                # "We listed nothing" and "nothing is worth analysing" are
+                # different claims, and the scan cannot tell which it has.
+                raise WaasApiError(
+                    'The application list came back empty, so this scan would '
+                    'report "no candidates" without having looked at anything.')
+
+            bandwidth, bytes_error = _advisor_bandwidth(account, names)
+            bytes_available = bool(bandwidth)
+
+            scan.apps_total = len(names)
+            scan.bytes_available = bytes_available
+            scan.counts_total = len(names)      # stage 2 adds to this later
+            db.session.commit()
+
+            _emit('listed', total=len(names), bytes_available=bytes_available)
+
+            # --- fan-out clients, detached from the account ----------------
+            clients = []
+            for _i in range(ADVISOR_CLIENT_POOL):
+                client = WaasClient.from_account(account)
+                client._account = None
+                clients.append(client)
+            lease = ClientLease(clients)
+
+            measures = {name: dict(bandwidth.get(name) or {}) for name in names}
+            progress = {'done': 0}
+
+            def _tick(app_name=None):
+                progress['done'] += 1
+                scan.counts_done = progress['done']
+                _emit('count_done', done=progress['done'],
+                      total=scan.counts_total, app=app_name)
+
+            # --- stage 1: volume ------------------------------------------
+            def _volume(name):
+                with lease.borrow() as client:
+                    value, error = _advisor_count(client, name, window,
+                                                  sig.TOTAL_FILTER)
+                measures[name]['requests'] = value
+                if error:
+                    measures[name]['error'] = error
+                _tick(name)
+
+            run_in_pool([lambda n=n: _volume(n) for n in names],
+                        ADVISOR_VOLUME_BUDGET, pool_size=ADVISOR_POOL_SIZE)
+            db.session.commit()
+
+            # --- stage 2: composition, only above the floor ---------------
+            busy = [name for name in names
+                    if sig.above_floor(measures[name],
+                                       bytes_available=bytes_available)]
+            scan.counts_total = len(names) + len(busy) * sig.SIGNAL_COUNT
+            db.session.commit()
+            _emit('stage2', apps=len(busy), total=scan.counts_total)
+
+            def _signal(name, key, fields):
+                with lease.borrow() as client:
+                    value, error = _advisor_count(client, name, window, fields)
+                measures[name][key] = value
+                if error:
+                    measures[name].setdefault('signal_errors', {})[key] = error
+                _tick(name)
+
+            jobs = [lambda n=n, k=k, f=f: _signal(n, k, f)
+                    for n in busy
+                    for k, f in sig.COUNT_FILTERS.items()]
+            run_in_pool(jobs, ADVISOR_SIGNAL_BUDGET, pool_size=ADVISOR_POOL_SIZE)
+
+            # --- score -----------------------------------------------------
+            document = report_builder.build(measures, {
+                'account_name': account.account_name,
+                'window_days': scan.window_days,
+                'bytes_available': bytes_available,
+                'bytes_error': bytes_error,
+            })
+
+            scan.facts = measures
+            scan.result = document
+            scan.counts_done = progress['done']
+            scan.status = TrafficAdvisorScan.STATUS_COMPLETE
+            scan.completed_at = datetime.utcnow()
+            db.session.commit()
+
+            _emit('completed', redirect_url=f'/traffic/advisor/{scan_id}/report')
+
+        except Exception as e:  # noqa: BLE001 — terminal-state guarantee
+            logger.error('run_traffic_advisor_scan error: %s', traceback.format_exc())
+            scan = db.session.get(TrafficAdvisorScan, scan_id)
+            if scan is not None:
+                scan.status = TrafficAdvisorScan.STATUS_ERROR
+                scan.error_message = str(e)
+                scan.completed_at = datetime.utcnow()
+                db.session.commit()
+            _emit('error', reason=str(e))
+
+        finally:
+            clear_join_signal(session_id)

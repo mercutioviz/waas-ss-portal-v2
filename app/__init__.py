@@ -288,7 +288,7 @@ def create_app(config_name='default'):
         return {'csrf_token': generate_csrf}
 
     # Register blueprints
-    from app.routes import main, auth, admin, accounts, applications, certificates, logs, proxy, templates, reports, features, profiler, config_history, search, review, traffic, traffic_compare, trial, consolidation
+    from app.routes import main, auth, admin, accounts, applications, certificates, logs, proxy, templates, reports, features, profiler, config_history, search, review, traffic, traffic_compare, traffic_advisor, trial, consolidation
     from app.routes import help as help_bp
     app.register_blueprint(main.bp)
     app.register_blueprint(auth.bp)
@@ -309,6 +309,8 @@ def create_app(config_name='default'):
     app.register_blueprint(review.bp)
     app.register_blueprint(traffic.bp)
     app.register_blueprint(traffic_compare.bp)
+    # More specific than `traffic`'s /traffic prefix, as with compare.
+    app.register_blueprint(traffic_advisor.bp)
     app.register_blueprint(trial.bp)
     app.register_blueprint(consolidation.bp)
 
