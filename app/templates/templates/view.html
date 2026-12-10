@@ -197,9 +197,11 @@
         {% endif %}
     </div>
 </div>
-{% endblock %}
 
-{# Diff Preview Modal #}
+{# Diff Preview Modal. Must stay inside `block content`: markup placed between
+   this block and `block extra_js` is outside every block, and Jinja discards
+   it when this template extends base.html — the modal silently never renders
+   and the preview handler blows up on a null element. #}
 <div class="modal fade" id="diffPreviewModal" tabindex="-1" aria-labelledby="diffPreviewLabel" aria-hidden="true">
     <div class="modal-dialog modal-xl">
         <div class="modal-content">
@@ -226,6 +228,7 @@
         </div>
     </div>
 </div>
+{% endblock %}
 
 {% block extra_js %}
 <script>
@@ -347,10 +350,19 @@ window.TEMPLATE_CONFIG = {{ template.config_dict|tojson }};
                         window.showToast(data.error || '{{ _("Failed to load config") }}', 'danger');
                         return;
                     }
-                    renderDiff(data.config, window.TEMPLATE_CONFIG);
-                    new bootstrap.Modal(document.getElementById('diffPreviewModal')).show();
+                    // Kept separate from the fetch's own .catch below: a
+                    // throw in here is a rendering bug, not a failed request,
+                    // and reporting it as one sends you hunting the API.
+                    try {
+                        renderDiff(data.config, window.TEMPLATE_CONFIG);
+                        new bootstrap.Modal(document.getElementById('diffPreviewModal')).show();
+                    } catch (err) {
+                        console.error('Template preview: rendering the diff failed', err);
+                        window.showToast('{{ _("Loaded the config, but could not display the preview") }}', 'danger');
+                    }
                 })
-                .catch(function() {
+                .catch(function(err) {
+                    console.error('Template preview: loading the application config failed', err);
                     window.showToast('{{ _("Failed to load application config") }}', 'danger');
                 })
                 .finally(function() {
