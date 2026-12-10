@@ -7,6 +7,8 @@ Auth priority:
   2. If v2 email/password credentials are available, obtain (or refresh)
      a v2 auth token via POST /api_login/ and use it as Bearer token.
 """
+import base64
+import binascii
 import logging
 import time
 import requests
@@ -103,11 +105,45 @@ class WaasClient:
     # v2 Login
     # ------------------------------------------------------------------
     @staticmethod
-    def v2_login(email, password, base_url_v2=None):
+    def v2_token_account_id(token):
+        """The WaaS account a v2 token is scoped to, as a string.
+
+        A v2 token is two dot-separated parts: base64 JSON claims
+        ``{acc_id, user_id, expiration}`` and a signature. The account is
+        baked in at login and no header or query parameter retargets it, so
+        reading it back is the only way to tell whether a cached token still
+        addresses the account its row claims.
+
+        Returns None when the token is absent or unreadable — callers must
+        treat that as "unknown", never as "matches".
+        """
+        if not token:
+            return None
+        try:
+            claims = token.split('.')[0]
+            claims += '=' * (-len(claims) % 4)
+            payload = json.loads(base64.urlsafe_b64decode(claims))
+        except (ValueError, TypeError, json.JSONDecodeError, binascii.Error):
+            return None
+        account_id = payload.get('acc_id')
+        return str(account_id) if account_id is not None else None
+
+    @staticmethod
+    def v2_login(email, password, base_url_v2=None, account_id=None):
         """Authenticate against the v2 API and return (token, expiry).
 
         Sends ``POST /v2/waasapi/api_login/`` with form-urlencoded
         ``email`` and ``password``.
+
+        ``account_id`` selects which of the login's accounts the token
+        addresses. **It is undocumented** — the v2 OpenAPI spec lists only
+        ``email`` and ``password`` — but it is the only way to reach a
+        non-default account: a login otherwise lands on the user's default
+        account and the scope is sealed inside the token. Verified
+        2026-12-10; ``account``, ``acc_id`` and ``account_idx`` are accepted
+        and silently ignored, so the exact spelling matters.
+
+        Omit it to get the login's default account.
 
         Returns:
             tuple: (key: str, expiry: int) — the auth token and its
@@ -123,12 +159,17 @@ class WaasClient:
         v2_base = v2_base.rstrip('/')
         url = f'{v2_base}/api_login/'
 
-        logger.info(f'WaaS v2 Login Request: POST {url} (email={email})')
+        payload = {'email': email, 'password': password}
+        if account_id:
+            payload['account_id'] = str(account_id)
+
+        logger.info(f'WaaS v2 Login Request: POST {url} (email={email}'
+                    f'{", account_id=" + str(account_id) if account_id else ""})')
 
         try:
             response = requests.post(
                 url,
-                data={'email': email, 'password': password},
+                data=payload,
                 headers={
                     'Accept': 'application/json',
                     'Content-Type': 'application/x-www-form-urlencoded',
@@ -177,17 +218,32 @@ class WaasClient:
 
     @classmethod
     def _resolve_v2_token(cls, account):
-        """Return a valid v2 auth token for the given account.
+        """Return a valid v2 auth token scoped to this account.
 
-        Uses cached token if still valid; otherwise performs a fresh login
-        and caches the new token on the account model.
+        Uses the cached token when it is both unexpired **and** scoped to the
+        account the row records; otherwise performs a fresh login and caches
+        the new token on the account model.
+
+        The scope half of that test matters because a token outlives a change
+        to ``waas_account_id``. Serving a cached token for the previous
+        account would answer every v2 call with the wrong account's data —
+        and the v2 API reports that as ``200`` with ``count: 0`` rather than
+        as an error, which reads as "this account is empty".
         """
-        if account.v2_token_valid:
-            logger.debug('Using cached v2 auth token.')
-            return account.v2_auth_token
+        wanted = (account.waas_account_id or '').strip() or None
 
-        logger.info('v2 auth token missing or expired — refreshing via login.')
-        key, expiry = cls.v2_login(account.waas_email, account.waas_password)
+        if account.v2_token_valid:
+            scope = cls.v2_token_account_id(account.v2_auth_token)
+            if wanted is None or scope is None or scope == wanted:
+                logger.debug('Using cached v2 auth token.')
+                return account.v2_auth_token
+            logger.info(f'Cached v2 token is scoped to account {scope}, not '
+                        f'{wanted} — re-logging in.')
+        else:
+            logger.info('v2 auth token missing or expired — refreshing via login.')
+
+        key, expiry = cls.v2_login(account.waas_email, account.waas_password,
+                                   account_id=wanted)
 
         # Cache on the account (caller should commit the session)
         account.v2_auth_token = key
