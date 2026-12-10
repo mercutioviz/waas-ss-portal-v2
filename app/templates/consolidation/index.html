@@ -34,7 +34,7 @@
                 <select class="form-select" id="account_id" name="account_id" required>
                     {% for acct in accounts %}
                     <option value="{{ acct.id }}"
-                        {% if selected_account and acct.id == selected_account.id %}selected{% endif %}>
+                        {% if default_account and acct.id == default_account.id %}selected{% endif %}>
                         {{ acct.account_name }}{% if not acct.has_v2_credentials %} — {{ _('API key only') }}{% endif %}
                     </option>
                     {% endfor %}
@@ -66,10 +66,23 @@
 
 <div class="card">
     <div class="card-header d-flex justify-content-between align-items-center">
-        <span><i class="bi bi-clock-history"></i> {{ _('Recent scans') }}</span>
+        <span>
+            <i class="bi bi-clock-history"></i> {{ _('Recent scans') }}
+            {% if selected_account %}
+            <span class="text-muted">— {{ selected_account.account_name }}</span>
+            {% else %}
+            <span class="text-muted">— {{ _('all accounts') }}</span>
+            {% endif %}
+        </span>
         {% if selected_account %}
-        <a href="{{ url_for('consolidation.index') }}" class="btn btn-sm btn-outline-secondary">
+        <a href="{{ url_for('consolidation.index', account_id='all') }}"
+           class="btn btn-sm btn-outline-secondary">
             {{ _('Show all accounts') }}
+        </a>
+        {% elif default_account %}
+        <a href="{{ url_for('consolidation.index', account_id=default_account.id) }}"
+           class="btn btn-sm btn-outline-secondary">
+            {{ _('Show %(name)s only', name=default_account.account_name) }}
         </a>
         {% endif %}
     </div>
@@ -123,7 +136,13 @@
         </table>
     </div>
     {% else %}
-    <div class="card-body text-muted">{{ _('No scans yet.') }}</div>
+    <div class="card-body text-muted">
+        {% if selected_account %}
+            {{ _('No scans yet for %(name)s.', name=selected_account.account_name) }}
+        {% else %}
+            {{ _('No scans yet.') }}
+        {% endif %}
+    </div>
     {% endif %}
 </div>
 {% endblock %}

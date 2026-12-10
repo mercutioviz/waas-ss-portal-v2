@@ -126,6 +126,92 @@ class TestIndex:
         assert '/auth/login' in resp.headers['Location']
 
 
+class TestShowAllAccounts:
+    """Regression: "Show all accounts" could not show all accounts.
+
+    The button linked to the bare index, and the bare index falls back to
+    the portal-wide account scope held in the session — so the filter was
+    reapplied and the page came back identical. The scope is persistent and
+    set from the navbar, so in practice it was always populated and the
+    button was dead on every visit. `account_id=all` is the opt-out.
+    """
+
+    @pytest.fixture
+    def two_accounts(self, db, user, account, api_key_account):
+        return account, api_key_account
+
+    def scoped_client(self, logged_in_client, account):
+        with logged_in_client.session_transaction() as sess:
+            sess['current_account_id'] = account.id
+        return logged_in_client
+
+    def history(self, resp):
+        """Just the scan-history table.
+
+        The account picker above it lists every account unconditionally, so
+        a body-wide assertion cannot tell a filtered history from an
+        unfiltered one.
+        """
+        assert resp.status_code == 200
+        return resp.data.split(b'<tbody>')[-1]
+
+    def test_scope_narrows_the_list_by_default(self, logged_in_client, db, user,
+                                               two_accounts):
+        first, second = two_accounts
+        make_scan(db, user, first, session_id='s1')
+        make_scan(db, user, second, session_id='s2')
+
+        rows = self.history(
+            self.scoped_client(logged_in_client, first).get('/consolidation/'))
+        assert b'Acme WaaS' in rows
+        assert b'Keyed' not in rows
+
+    def test_all_shows_every_account(self, logged_in_client, db, user, two_accounts):
+        first, second = two_accounts
+        make_scan(db, user, first, session_id='s1')
+        make_scan(db, user, second, session_id='s2')
+
+        client = self.scoped_client(logged_in_client, first)
+        rows = self.history(client.get('/consolidation/?account_id=all'))
+        assert b'Acme WaaS' in rows
+        assert b'Keyed' in rows
+
+    def test_all_does_not_clear_the_portal_wide_scope(self, logged_in_client, db,
+                                                      user, two_accounts):
+        # Asking this one page for everything must not change what every
+        # other page in the portal is scoped to.
+        first, _second = two_accounts
+        client = self.scoped_client(logged_in_client, first)
+        client.get('/consolidation/?account_id=all')
+        with client.session_transaction() as sess:
+            assert sess['current_account_id'] == first.id
+
+    def test_the_button_target_is_reachable(self, logged_in_client, db, user,
+                                            two_accounts):
+        # The bug was a dead link, so pin the href the template emits rather
+        # than only the route that serves it.
+        first, _second = two_accounts
+        resp = self.scoped_client(logged_in_client, first).get('/consolidation/')
+        assert b'/consolidation/?account_id=all' in resp.data
+
+    def test_a_foreign_account_id_never_enters_the_session_scope(
+            self, logged_in_client, db, user, other_user, account):
+        foreign = WaasAccount(user_id=other_user.id, account_name='NotYours',
+                              is_active=True)
+        foreign.api_key = 'k'
+        db.session.add(foreign)
+        db.session.commit()
+
+        logged_in_client.get(f'/consolidation/?account_id={foreign.id}')
+        with logged_in_client.session_transaction() as sess:
+            assert sess.get('current_account_id') != foreign.id
+
+    def test_an_owned_account_id_sets_the_scope(self, logged_in_client, account):
+        logged_in_client.get(f'/consolidation/?account_id={account.id}')
+        with logged_in_client.session_transaction() as sess:
+            assert sess['current_account_id'] == account.id
+
+
 class TestStartScan:
     def test_creates_row_and_spawns_greenlet(self, logged_in_client, account,
                                              spawn_stub, db):

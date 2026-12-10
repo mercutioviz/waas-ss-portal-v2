@@ -72,26 +72,54 @@ def _get_scan_for_user(scan_id):
 @bp.route('/')
 @login_required
 def index():
-    """Account picker plus this user's scan history."""
+    """Account picker plus this user's scan history.
+
+    The history is scoped to one account by default, because a reader
+    arriving from the navbar's account switcher expects the page to honour
+    it. That makes an *absent* ``account_id`` mean "use the portal-wide
+    scope", not "show everything" — so ``account_id=all`` is the explicit
+    opt-out. Without a distinct value for it there is no way to ask for
+    every account, since the session scope would simply be reapplied and the
+    page would come back looking unchanged.
+    """
     accounts = get_user_accounts(current_user)
 
-    account_id = request.args.get('account_id', type=int)
-    if account_id:
-        session['current_account_id'] = account_id
-    elif g.current_account:
-        account_id = g.current_account.id
+    requested = (request.args.get('account_id') or '').strip()
+    show_all = requested.lower() == 'all'
 
-    selected_account = _get_account_for_user(account_id) if account_id else None
+    selected_account = None
+    if not show_all:
+        account_id = request.args.get('account_id', type=int)
+        if account_id:
+            selected_account = _get_account_for_user(account_id)
+            if selected_account:
+                # Only ever write the portal-wide scope with an id this user
+                # has just been confirmed to own. Writing it first let a
+                # foreign or shared id land in the session, where it then
+                # failed the owner-only lookup and silently showed every
+                # account's scans under the heading of one.
+                session['current_account_id'] = selected_account.id
+        elif g.current_account:
+            # `g.current_account` honours sharing; this page does not, so the
+            # scope only narrows the list when the user actually owns it.
+            selected_account = _get_account_for_user(g.current_account.id)
 
     scans_query = ConsolidationScan.query.filter_by(user_id=current_user.id)
     if selected_account:
         scans_query = scans_query.filter_by(account_id=selected_account.id)
     scans = scans_query.order_by(ConsolidationScan.created_at.desc()).limit(25).all()
 
+    # Keep the scan form pointed at the scoped account even while the history
+    # below it shows every account.
+    default_account = selected_account
+    if default_account is None and g.current_account:
+        default_account = _get_account_for_user(g.current_account.id)
+
     return render_template(
         'consolidation/index.html',
         accounts=accounts,
         selected_account=selected_account,
+        default_account=default_account,
         scans=scans,
         status_badges=SCAN_STATUS_BADGES,
     )
