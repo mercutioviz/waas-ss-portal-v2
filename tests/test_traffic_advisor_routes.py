@@ -288,3 +288,112 @@ class TestCountHelper:
                 return {}
 
         assert _advisor_count(Empty(), 'app', (0, 1), {}) == (0, None)
+
+
+class TestScanTask:
+    """The background task itself, with the API and the pool stubbed out.
+
+    Both tests here exist because of one live failure: progress was written
+    to the ORM from inside a greenlet, the expired instance tried to reload,
+    there was no app context, and the poisoned session then stopped the error
+    handler writing a terminal status — so the row sat in 'scanning' forever.
+    """
+
+    @pytest.fixture
+    def account(self, app, db, user):
+        acc = WaasAccount(user_id=user.id, account_name='Task Co', is_active=True)
+        acc.api_key = 'k'
+        db.session.add(acc)
+        db.session.commit()
+        return acc
+
+    def _stub(self, monkeypatch, counts=None, lister=None):
+        """Run tasks inline; no gevent, no network."""
+        from app import background_tasks as bt
+
+        monkeypatch.setattr(bt, 'ClientLease', lambda clients: _InlineLease())
+        monkeypatch.setattr(bt.WaasClient, 'from_account',
+                            classmethod(lambda cls, a: _StubClient(lister)))
+        monkeypatch.setattr(bt, '_advisor_bandwidth',
+                            lambda account, names: ({}, 'no v2 credentials'))
+        monkeypatch.setattr('app.overview_dashboard.run_in_pool',
+                            lambda tasks, budget, pool_size=4:
+                            [t() for t in tasks] and len(tasks))
+        if counts is not None:
+            monkeypatch.setattr(bt, '_advisor_count', counts)
+        monkeypatch.setattr('app.socketio_events.pending_join',
+                            lambda sid: _Signal())
+        monkeypatch.setattr('app.socketio_events.clear_join_signal',
+                            lambda sid: None)
+
+    def test_a_scan_produces_a_durable_report(self, app, db, user, account,
+                                              monkeypatch):
+        from app.background_tasks import run_traffic_advisor_scan
+
+        self._stub(monkeypatch,
+                   counts=lambda client, name, window, fields, tries=2: (500_000, None))
+        scan = make_scan(db, user, account, status=TrafficAdvisorScan.STATUS_PENDING,
+                         session_id='task-ok')
+        run_traffic_advisor_scan(app, scan.id, scan.session_id)
+
+        db.session.refresh(scan)
+        assert scan.status == TrafficAdvisorScan.STATUS_COMPLETE
+        assert scan.apps_total == 2
+        assert scan.counts_done == scan.counts_total
+        assert scan.result['summary']['apps_counted'] == 2
+
+    def test_an_empty_application_list_fails_loudly(self, app, db, user, account,
+                                                    monkeypatch):
+        """"We listed nothing" must never render as "no candidates found"."""
+        from app.background_tasks import run_traffic_advisor_scan
+
+        self._stub(monkeypatch, lister={'results': []})
+        scan = make_scan(db, user, account, status=TrafficAdvisorScan.STATUS_PENDING,
+                         session_id='task-empty')
+        run_traffic_advisor_scan(app, scan.id, scan.session_id)
+
+        db.session.refresh(scan)
+        assert scan.status == TrafficAdvisorScan.STATUS_ERROR
+        assert 'empty' in scan.error_message
+
+    def test_a_mid_scan_explosion_still_reaches_a_terminal_status(
+            self, app, db, user, account, monkeypatch):
+        from app.background_tasks import run_traffic_advisor_scan
+
+        def boom(*a, **k):
+            raise RuntimeError('something flushed badly')
+
+        self._stub(monkeypatch, counts=boom)
+        scan = make_scan(db, user, account, status=TrafficAdvisorScan.STATUS_PENDING,
+                         session_id='task-boom')
+        run_traffic_advisor_scan(app, scan.id, scan.session_id)
+
+        db.session.refresh(scan)
+        assert scan.status == TrafficAdvisorScan.STATUS_ERROR
+        assert scan.completed_at is not None
+
+
+class _Signal:
+    def wait(self, timeout=None):
+        return True
+
+
+class _InlineLease:
+    def borrow(self):
+        from contextlib import contextmanager
+
+        @contextmanager
+        def _lease():
+            yield _StubClient()
+        return _lease()
+
+
+class _StubClient:
+    def __init__(self, lister=None):
+        self._lister = lister
+        self._account = None
+
+    def list_applications(self, params=None):
+        if self._lister is not None:
+            return self._lister
+        return {'results': [{'name': 'app-one'}, {'name': 'app-two'}]}

@@ -96,9 +96,16 @@ MEDIA_SHARE = 0.50
 ATTACK_SHARE = 0.05
 
 #: Bytes per request above which responses are heavy enough that compression
-#: and cacheability are worth a look on their own. 500 KB is well past any
-#: HTML document and past most images.
-HEAVY_RESPONSE_BYTES = 500 * 1024
+#: and cacheability are worth a look on their own. Still well past any HTML
+#: document and past most images.
+#:
+#: 500 KB was the first guess and it was wrong in the worst possible place:
+#: the application holding **48% of a live account's metered traffic** sits at
+#: 461 KB per request and fired nothing. A threshold that misses the single
+#: largest consumer on the account is not a conservative threshold, it is a
+#: broken one. Small apps are not a risk here — composition is only measured
+#: above the size floor, so a 2-request app at 904 KB/request is never asked.
+HEAVY_RESPONSE_BYTES = 256 * 1024
 
 
 def share(part, whole):

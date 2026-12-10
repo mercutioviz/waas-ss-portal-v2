@@ -1899,13 +1899,22 @@ def run_traffic_advisor_scan(app, scan_id: int, session_id: str) -> None:
             lease = ClientLease(clients)
 
             measures = {name: dict(bandwidth.get(name) or {}) for name in names}
-            progress = {'done': 0}
+            progress = {'done': 0, 'total': len(names)}
 
             def _tick(app_name=None):
+                """Progress from inside a greenlet: emit, touch no ORM.
+
+                `scan` is expired after every commit, so assigning to it here
+                triggers a lazy reload, which reaches for `current_app` — and
+                greenlets do not inherit the app context. The first live run
+                died exactly that way, and because the failed flush poisoned
+                the session, the error handler could not write a terminal
+                status either. Counters live in a plain dict and are written
+                back in the parent context between stages.
+                """
                 progress['done'] += 1
-                scan.counts_done = progress['done']
                 _emit('count_done', done=progress['done'],
-                      total=scan.counts_total, app=app_name)
+                      total=progress['total'], app=app_name)
 
             # --- stage 1: volume ------------------------------------------
             def _volume(name):
@@ -1919,15 +1928,17 @@ def run_traffic_advisor_scan(app, scan_id: int, session_id: str) -> None:
 
             run_in_pool([lambda n=n: _volume(n) for n in names],
                         ADVISOR_VOLUME_BUDGET, pool_size=ADVISOR_POOL_SIZE)
+            scan.counts_done = progress['done']
             db.session.commit()
 
             # --- stage 2: composition, only above the floor ---------------
             busy = [name for name in names
                     if sig.above_floor(measures[name],
                                        bytes_available=bytes_available)]
-            scan.counts_total = len(names) + len(busy) * sig.SIGNAL_COUNT
+            progress['total'] = len(names) + len(busy) * sig.SIGNAL_COUNT
+            scan.counts_total = progress['total']
             db.session.commit()
-            _emit('stage2', apps=len(busy), total=scan.counts_total)
+            _emit('stage2', apps=len(busy), total=progress['total'])
 
             def _signal(name, key, fields):
                 with lease.borrow() as client:
@@ -1961,6 +1972,10 @@ def run_traffic_advisor_scan(app, scan_id: int, session_id: str) -> None:
 
         except Exception as e:  # noqa: BLE001 — terminal-state guarantee
             logger.error('run_traffic_advisor_scan error: %s', traceback.format_exc())
+            # A failed flush leaves the session unusable, so the terminal
+            # status could not be written without this — the row would stay
+            # in 'scanning' forever and the watch page would spin.
+            db.session.rollback()
             scan = db.session.get(TrafficAdvisorScan, scan_id)
             if scan is not None:
                 scan.status = TrafficAdvisorScan.STATUS_ERROR

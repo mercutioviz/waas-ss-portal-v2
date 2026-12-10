@@ -25,7 +25,7 @@ on 2026-12-10 unless stated otherwise.
 | Phase | Scope | State |
 |-------|-------|-------|
 | 0 | v2 account scoping fix — `accounts.py`, `waas_client.v2_login`, `app/v2_scope.py` | **done**, 2026-12-10 |
-| 1 | Volume + count-derived signals, cost model, signature clustering, report | planned |
+| 1 | Volume + count-derived signals, cost model, signature clustering, report | **done**, 2026-12-10 |
 | 2 | Row-sample layer: cache-cold, host spread, IP concentration | planned |
 | 3 | Dedupe against prior pulls, pre-filled pull launch, HTML export, palette links | planned |
 
@@ -399,6 +399,34 @@ days is a different feature with a different failure mode. The advisor says
 what to run and in what order; a human presses go.
 
 ---
+
+## 7.1 As built — validated live 2026-12-10
+
+One scan of the 95-application account through the real background task:
+**501 counts, 637s, every application counted, bandwidth available.**
+
+Four things only the live run could have found, each now pinned by a test:
+
+- **Progress must not touch the ORM from a greenlet.** `scan` is expired after
+  every commit, so assigning to it triggers a lazy reload, which reaches for
+  `current_app`. The first run died there — and the poisoned session then
+  stopped the error handler writing a terminal status, so the row sat in
+  `scanning` forever. Counters live in a plain dict; the row is updated in the
+  parent context between stages, and the handler rolls back first.
+- **`heavy-responses` at 500 KB missed the biggest application on the
+  account.** Showdirector serves 461 KB per request and holds 48% of all
+  metered traffic. Threshold is 256 KB; small apps are no risk because
+  composition is only measured above the size floor.
+- **A family must be a shared shape, not a shared absence.** Grouping on "no
+  dominant class" put a 6.8 TB JSON API, a 588 GB service, a 212 GB tracker
+  and a 57 GB beta site in one family and claimed one pull covered all four.
+  A signature now needs at least one dominant dimension.
+- **The media class earns its place.** `den-streamer` reports
+  `media-delivery 40,889,876 requests (100%)` instead of reading as
+  featureless.
+
+Re-scoring the stored facts after the last two fixes cost **zero API calls**,
+which is what `facts_data` is for.
 
 ## 8. Open questions
 

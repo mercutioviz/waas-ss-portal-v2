@@ -105,6 +105,15 @@ class TestFindings:
         found = [s for s in sig.findings(row) if s['code'] == 'heavy-responses']
         assert found
 
+    def test_heavy_responses_catches_the_biggest_app_on_the_account(self):
+        """Live: 461 KB/request on the app holding 48% of the account's bytes.
+
+        The first threshold was 500 KB and missed it, which is the one place
+        a threshold must not be wrong.
+        """
+        row = app_row(requests=15_445_026, metered_bytes=7_296_000_000_000)
+        assert 'heavy-responses' in codes(sig.findings(row))
+
     def test_attack_share_reports_absolute_bytes(self):
         """2.1% of 6.8 TB outweighs 6.1% of 230 GB; percentages hide that."""
         big = sig.findings(app_row(metered_bytes=7_294_000_000_000, bad_share=0.051))
@@ -280,6 +289,24 @@ class TestFamilies:
         found, singletons = cluster.families(scored)
         assert not found
         assert len(singletons) == 5
+
+    def test_a_shared_absence_is_not_a_family(self):
+        """Live: a 6.8 TB JSON API, a 588 GB service and a 212 GB tracker were
+        grouped because none had a dominant class, and the report then claimed
+        one pull covered all three."""
+        apps = {
+            'showdirector': app_row(requests=15_445_026, metered_bytes=7_296_000_000_000),
+            'stratusuns': app_row(requests=3_747_638, metered_bytes=631_000_000_000),
+            'xtracker': app_row(requests=4_191_884, metered_bytes=228_000_000_000),
+        }
+        scored, _ = scoring.score_account(apps)
+        found, singletons = cluster.families(scored)
+        assert found == []
+        assert len(singletons) == 3
+
+    def test_is_classifiable_requires_a_dominant_dimension(self):
+        assert not cluster.is_classifiable(('none', 'some', 'none', 'none'))
+        assert cluster.is_classifiable(('most', 'none', 'none', 'none'))
 
     def test_description_names_the_shape(self):
         scored = self._scored(farm(4))

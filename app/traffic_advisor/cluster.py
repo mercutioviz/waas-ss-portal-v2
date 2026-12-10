@@ -51,6 +51,21 @@ def signature(app):
     )
 
 
+def is_classifiable(sig_tuple):
+    """Does this signature say anything positive about the traffic?
+
+    A family must be a shared *shape*, not a shared absence. Grouping on
+    "nothing dominates" put a 6.8 TB JSON API, a 588 GB service, a 212 GB
+    tracker and a 57 GB beta site into one family on a live account, and the
+    report then claimed that pulling the first covered the other three. They
+    had nothing in common except that none of the measures was large.
+
+    So at least one dimension has to be genuinely dominant before a group is
+    called a family. The rest stay singletons and are reported as themselves.
+    """
+    return any(bucket in ('much', 'most') for bucket in sig_tuple)
+
+
 def describe_signature(sig_tuple):
     """A sentence naming what the family's traffic is made of."""
     crawler, not_found, static, media = sig_tuple
@@ -105,7 +120,7 @@ def families(scored, tiers=None, min_family=MIN_FAMILY):
 
     out = []
     for sig_tuple, members in buckets.items():
-        if len(members) < min_family:
+        if len(members) < min_family or not is_classifiable(sig_tuple):
             singletons.extend(members)
             continue
         members.sort(key=lambda a: (a.get('metered_bytes') or 0,
