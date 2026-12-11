@@ -30,6 +30,7 @@ on `type` strings that only a real export can supply. See
 
 Not to be confused with `migrations/` at the repo root, which is Alembic.
 """
+from app.migration.capability import CAPABILITIES, lookup, unmapped_types
 from app.migration.parse import (
     ENVELOPE_TYPED_LIST,
     ENVELOPE_UNKNOWN,
@@ -37,15 +38,24 @@ from app.migration.parse import (
     parse_export,
     split_type_path,
 )
+from app.migration.report import build_report
 from app.migration.scrub import REDACTED, is_secret_key, scrub
+from app.migration.sizing import build_sizing
+from app.migration.tls import build_tls
 
 __all__ = [
+    'CAPABILITIES',
     'ENVELOPE_TYPED_LIST',
     'ENVELOPE_UNKNOWN',
     'MigrationParseError',
     'REDACTED',
+    'build_report',
+    'build_sizing',
+    'build_tls',
     'is_secret_key',
+    'lookup',
     'parse_export',
     'scrub',
     'split_type_path',
+    'unmapped_types',
 ]

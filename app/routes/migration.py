@@ -37,7 +37,7 @@ from werkzeug.utils import secure_filename
 
 from app import db, limiter
 from app.forms import ApplianceConfigUploadForm
-from app.migration import MigrationParseError, parse_export
+from app.migration import MigrationParseError, build_report, parse_export
 from app.models import AuditLog, MigrationAssessment
 
 bp = Blueprint('migration', __name__, url_prefix='/migration')
@@ -131,6 +131,14 @@ def upload():
         label=(form.label.data or '').strip() or None,
     )
     assessment.inventory = inventory
+    try:
+        assessment.result = build_report(inventory)
+    except Exception:
+        # The inventory is the expensive, irreplaceable half — the report is a
+        # pure function of it and can be rebuilt on the report page. Never
+        # lose an upload because the assessment layer tripped over something
+        # new in the file.
+        logger.exception('Failed to build migration report; inventory kept')
     db.session.add(assessment)
     db.session.commit()
 
@@ -160,9 +168,26 @@ def report(assessment_id):
               'warning')
         return redirect(url_for('migration.index'))
 
+    # The assessment is a pure function of the inventory, so a missing or
+    # stale one is rebuilt rather than re-uploaded. That is also how an
+    # improved capability table reaches assessments already on file.
+    result = assessment.result
+    if not result:
+        try:
+            result = build_report(inventory)
+            assessment.result = result
+            db.session.commit()
+        except Exception:
+            logger.exception('Failed to build migration report')
+            flash(_('The assessment could not be built from this inventory. '
+                    'The object inventory below is still accurate.'), 'warning')
+            result = None
+
     return render_template('migration/report.html',
                            assessment=assessment,
                            inventory=inventory,
+                           result=result,
+                           headline=(result or {}).get('headline', {}),
                            envelope=inventory.get('envelope', {}),
                            secrets=inventory.get('secrets', {}),
                            types=inventory.get('types', []))

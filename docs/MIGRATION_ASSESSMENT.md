@@ -24,8 +24,15 @@ certificate upload. See the development plan for the full design.
 |-------|-------|-------|
 | 1 | Upload, parser, scrubber, object inventory report | **done** |
 | 0 | Format study against a real export (§1) | **done** — one export, 12.3.0.011 |
-| 2 | Capability table, sizing, TLS section, effort headline (§2) | next; WaaS side researched |
+| 2 | Capability table, sizing, TLS section, headline (§2–§4) | **done** |
 | 3 | Tier arithmetic, live hostname probe, shareable report | not started |
+
+Decisions taken with the user for phase 2: the capability table covers **all
+107 types** with per-entry provenance rather than a subset; sizing reports a
+**range** rather than a single figure; the headline is **counted blockers /
+decisions / routine** rather than a difficulty adjective; and the report is
+written for an **internal SA**, so backend IPs and service names are shown in
+full and gap language is direct. A customer-shareable view stays phase 3.
 
 Phase 1 was built before phase 0 deliberately, inverting the plan's order. The
 format study needs a real export in hand, and the natural way to hand one over
@@ -189,6 +196,34 @@ settled first, against the v4 OpenAPI spec extracted per `CLAUDE.md`:
 curl -s "https://api.waas.barracudanetworks.com/v4/swagger/?format=openapi" -o v4sw.html
 grep -o '"tags": \["[^"]*"\]' v4sw.html | sed 's/"tags": \["//;s/"\]//' | sort -u
 ```
+
+### 2.0 Shape of the table as built
+
+`app/migration/capability.py`, 107 entries, every one carrying a `source`
+(a test fails the build if one does not):
+
+| Verdict | Entries | Reported as |
+|---|---|---|
+| `CARRIED` | 38 | Routine carry-over |
+| `RESHAPED` | 29 | Decisions needed |
+| `NOT_APPLICABLE` | 27 | *nothing* |
+| `NO_EQUIVALENT` | 10 | Blockers |
+| `LEARNED` | 3 | *nothing* |
+
+`LEARNED` is a fifth verdict the original plan did not have. It exists because
+of §1.3: adaptive profiling output is neither carried, reshaped, nor lost, and
+filing 13,598 objects under any of those three makes a routine migration look
+impossible.
+
+The ten blockers: `authentication`, `samlsp-service`,
+`ssl-client-authentication`, `ftp-security`, `ocsp-stapling`, `ssl-ocsp`,
+`instant-ssl`, `supply-chain`, `websocket-policies`, `gdpr-compliance`.
+
+Two of those were settled late and are worth recording. **`websocket`** appears
+four times in the Swagger page and none of them are in the API document — they
+are in the page's own New Relic telemetry JavaScript (`WS:"WebSocket"`). And
+**`connection_pooling`** turned out to be real, in the datapath options schema,
+so back-end connection pooling moved from a provisional gap to `CARRIED`.
 
 ### 2.1 Corrections to the provisional gap list
 

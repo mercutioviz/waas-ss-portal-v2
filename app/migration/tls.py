@@ -1,0 +1,264 @@
+"""Which certificates can actually come across, and which cannot.
+
+The headline risk of a WAF migration, and the one most likely to be found out
+on the day: **Barracuda omits private keys from the export unless *Allow
+Private Key Export* was set to Yes on the appliance.** The common case is an
+export that looks complete, carries every public certificate in full, and has
+no usable key material at all. The public half transfers; the half you need to
+serve traffic may not exist in the file.
+
+The appliance records the answer per certificate in `allow_private_key_export`
+— a plain "Yes"/"No" — so this does not have to be inferred. (The first
+version of the scrubber redacted that field as a secret, which is how it came
+to be allowlisted by name in `scrub.py`.)
+
+`certificates.signed_certificate` is base64-wrapped PEM, so subject, SANs and
+expiry are all readable here without contacting anything. That matters: it
+means the coverage check below — do the configured hostnames actually have a
+certificate? — runs offline, before anyone has WaaS credentials.
+"""
+from __future__ import annotations
+
+import base64
+import datetime
+
+#: Per-certificate outcomes, worst first.
+ACTION_REISSUE = 'reissue'
+ACTION_REPLACE = 'replace'
+ACTION_UPLOAD = 'upload'
+ACTION_UNKNOWN = 'unknown'
+
+ACTION_LABELS = {
+    ACTION_REISSUE: 'Private key not in the export',
+    ACTION_REPLACE: 'Self-signed — replace',
+    ACTION_UPLOAD: 'Ready to upload',
+    ACTION_UNKNOWN: 'Could not be read',
+}
+
+
+def _decode_certificate(blob):
+    """`signed_certificate` → an x509 object, or None.
+
+    The field is base64 wrapping PEM text, so it is decoded twice: once from
+    the transport base64, then by the PEM loader.
+    """
+    if not blob or not isinstance(blob, str):
+        return None
+    try:
+        from cryptography import x509
+    except ImportError:          # pragma: no cover - cryptography ships with the app
+        return None
+    try:
+        pem = base64.b64decode(blob, validate=False)
+    except Exception:
+        return None
+    try:
+        return x509.load_pem_x509_certificate(pem)
+    except Exception:
+        try:
+            return x509.load_der_x509_certificate(pem)
+        except Exception:
+            return None
+
+
+def _common_name(name):
+    from cryptography.x509.oid import NameOID
+    try:
+        values = name.get_attributes_for_oid(NameOID.COMMON_NAME)
+    except Exception:
+        return ''
+    return str(values[0].value) if values else ''
+
+
+def _sans(cert):
+    from cryptography import x509
+    try:
+        ext = cert.extensions.get_extension_for_class(x509.SubjectAlternativeName)
+    except Exception:
+        return []
+    try:
+        return [str(n) for n in ext.value.get_values_for_type(x509.DNSName)]
+    except Exception:
+        return []
+
+
+def _expiry(cert):
+    """Expiry as an aware UTC datetime, across cryptography versions."""
+    value = getattr(cert, 'not_valid_after_utc', None)
+    if value is None:
+        value = cert.not_valid_after
+        if value.tzinfo is None:
+            value = value.replace(tzinfo=datetime.timezone.utc)
+    return value
+
+
+def covers(pattern, hostname):
+    """Does a certificate name cover this hostname?
+
+    Wildcards are matched the way TLS actually treats them — one label only,
+    so `*.example.com` covers `www.example.com` but not `a.b.example.com` and
+    not the bare apex. Being strict here is the point: a coverage check that
+    waves wildcards through would report every hostname as covered and find
+    nothing.
+    """
+    pattern = str(pattern or '').strip().lower().rstrip('.')
+    hostname = str(hostname or '').strip().lower().rstrip('.')
+    if not pattern or not hostname:
+        return False
+    if pattern == hostname:
+        return True
+    if not pattern.startswith('*'):
+        return False
+    # Barracuda configs contain both `*.example.com` and the sloppier
+    # `*example.com`; treat the second as the suffix match it plainly means.
+    suffix = pattern[2:] if pattern.startswith('*.') else pattern[1:]
+    if not suffix:
+        return False
+    if pattern.startswith('*.'):
+        if not hostname.endswith('.' + suffix):
+            return False
+        label = hostname[:-(len(suffix) + 1)]
+        return bool(label) and '.' not in label
+    return hostname.endswith(suffix)
+
+
+def _analyse_one(obj, services, now):
+    payload = obj.get('payload', {})
+    name = str(payload.get('name') or obj.get('name') or '').strip()
+    exportable_raw = str(payload.get('allow_private_key_export') or '').strip()
+    exportable = exportable_raw.lower() in ('yes', 'true', 'on', '1')
+
+    cert = _decode_certificate(payload.get('signed_certificate'))
+    used_by = sorted(s['name'] for s in services
+                     if s.get('certificate') and s['certificate'] == name)
+
+    info = {
+        'name': name,
+        'used_by': used_by,
+        'key_exportable': exportable,
+        'key_exportable_recorded': bool(exportable_raw),
+        'readable': cert is not None,
+        'common_name': '', 'sans': [], 'issuer': '', 'self_signed': None,
+        'expires': None, 'days_remaining': None, 'expired': None,
+    }
+
+    if cert is not None:
+        subject = _common_name(cert.subject)
+        issuer = _common_name(cert.issuer)
+        expires = _expiry(cert)
+        info.update({
+            'common_name': subject,
+            'sans': _sans(cert),
+            'issuer': issuer,
+            'self_signed': subject == issuer and bool(subject),
+            'expires': expires.date().isoformat(),
+            'days_remaining': (expires - now).days,
+            'expired': expires <= now,
+        })
+
+    info['action'] = _action(info)
+    info['action_label'] = ACTION_LABELS[info['action']]
+    info['names'] = sorted(set(filter(None, [info['common_name']] + info['sans'])))
+    return info
+
+
+def _action(info):
+    """Worst actionable truth first.
+
+    The key question outranks the parse question deliberately: whether the
+    private key is in the file is both more consequential and answered by a
+    field that reads fine even when the certificate blob does not. Checking
+    readability first would file a cert with `allow_private_key_export: No`
+    and an unusable blob under "could not be read", losing the finding that
+    actually matters.
+    """
+    if info['key_exportable_recorded'] and not info['key_exportable']:
+        return ACTION_REISSUE
+    if not info['readable'] or not info['key_exportable_recorded']:
+        return ACTION_UNKNOWN
+    if info['self_signed']:
+        return ACTION_REPLACE
+    return ACTION_UPLOAD
+
+
+def build_tls(inventory, sizing, now=None):
+    """Certificate inventory plus a hostname coverage check."""
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    structural = inventory.get('structural') or {}
+    raw = structural.get('certificates', [])
+    services = sizing.get('services', [])
+    hostnames = sizing.get('hostnames', [])
+
+    certs = [_analyse_one(o, services, now) for o in raw]
+    certs.sort(key=lambda c: (c['action'] != ACTION_REISSUE,
+                              c['action'] != ACTION_UNKNOWN,
+                              c['name']))
+
+    all_names = [n for c in certs for n in c['names']]
+    uncovered = [h for h in hostnames
+                 if not any(covers(n, h) for n in all_names)]
+
+    no_key = [c['name'] for c in certs if c['action'] == ACTION_REISSUE]
+    self_signed = [c['name'] for c in certs if c['self_signed']]
+    expiring = [c['name'] for c in certs
+                if c['days_remaining'] is not None and 0 <= c['days_remaining'] <= 60]
+    expired = [c['name'] for c in certs if c['expired']]
+
+    return {
+        'certificates': certs,
+        'count': len(certs),
+        'no_private_key': no_key,
+        'self_signed': self_signed,
+        'expiring_soon': expiring,
+        'expired': expired,
+        'uncovered_hostnames': uncovered,
+        'notes': _notes(certs, no_key, self_signed, expired, expiring, uncovered,
+                        hostnames),
+    }
+
+
+def _notes(certs, no_key, self_signed, expired, expiring, uncovered, hostnames):
+    notes = []
+    if not certs:
+        notes.append('No certificates in this export.')
+        return notes
+
+    unrecorded = [c for c in certs if not c['key_exportable_recorded']]
+    if no_key:
+        notes.append(
+            f'{len(no_key)} of {len(certs)} certificates have '
+            f'allow_private_key_export set to No, so their private keys are '
+            f'not in this file. Re-export with private key export enabled on '
+            f'the appliance, or plan to reissue them. Finding this out on '
+            f'migration day is the single most expensive surprise here.')
+    elif not unrecorded:
+        notes.append(
+            f'All {len(certs)} certificates allow private key export, so the '
+            f'key material should be available to move.')
+
+    if unrecorded:
+        notes.append(
+            f'{len(unrecorded)} certificate(s) do not record '
+            f'allow_private_key_export at all; treat their key availability '
+            f'as unknown rather than assuming either way.')
+
+    if expired:
+        notes.append(f'{len(expired)} certificate(s) have already expired: '
+                     f'{", ".join(expired[:3])}.')
+    if expiring:
+        notes.append(f'{len(expiring)} certificate(s) expire within 60 days: '
+                     f'{", ".join(expiring[:3])}. Decide whether to migrate or '
+                     f'renew first.')
+    if self_signed:
+        notes.append(f'{len(self_signed)} certificate(s) are self-signed and '
+                     f'will need replacing for public use.')
+    if uncovered:
+        notes.append(
+            f'{len(uncovered)} configured hostname(s) are not covered by any '
+            f'certificate in this export: {", ".join(uncovered[:5])}'
+            f'{"…" if len(uncovered) > 5 else ""}. Each needs a certificate in '
+            f'WaaS, which may be a managed one.')
+    elif hostnames:
+        notes.append('Every configured hostname is covered by a certificate in '
+                     'this export.')
+    return notes

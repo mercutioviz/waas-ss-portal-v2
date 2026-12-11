@@ -65,6 +65,23 @@ MAX_NAMES_PER_TYPE = 40
 #: Cap on characters kept from a non-array top-level section such as Metadata.
 MAX_SECTION_CHARS = 4000
 
+#: Types whose **full payloads** are kept, not just field statistics.
+#:
+#: The inventory is a summary — one sample per type — which is right for
+#: `action-policies` at 2,659 objects and useless for sizing, which needs every
+#: service and every hostname. These types are small (5, 6, 11 objects on a
+#: real unit) and carry the structure the report is built from.
+STRUCTURAL_TYPES = frozenset((
+    'services', 'servers', 'website-profile', 'certificates',
+    'service-groups', 'vsites', 'security-policies', 'url-policies',
+    'authentication', 'ssl-client-authentication', 'ssl-policy',
+    'load-balancing', 'ftp-security',
+))
+
+#: Ceiling on retained payloads per structural type, so a pathological export
+#: cannot turn the inventory into a copy of itself.
+MAX_STRUCTURAL_OBJECTS = 500
+
 
 class MigrationParseError(Exception):
     """The uploaded file could not be read as an appliance config export.
@@ -263,10 +280,14 @@ class _TypeAccumulator:
         self.sample = None    # first payload seen, scrubbed
         self.path_names = set()  # trailing path segments, e.g. attack names
         self.adaptive = 0     # objects named `adaptive_*` (learned, not configured)
+        self.operations = {}  # CREATE = factory default, EDIT = operator changed it
         self._sample_is_adaptive = False
 
-    def add(self, payload, path_name=None):
+    def add(self, payload, path_name=None, operation=None):
         self.count += 1
+        if operation:
+            key = str(operation)
+            self.operations[key] = self.operations.get(key, 0) + 1
         if path_name:
             self.path_names.add(path_name)
 
@@ -314,6 +335,11 @@ class _TypeAccumulator:
             # learned state WaaS will rebuild, and how much a human chose.
             'adaptive': self.adaptive,
             'configured': self.count - self.adaptive,
+            # `EDIT` means the operator changed this object from its factory
+            # default — a free "a human chose this" signal, without needing to
+            # diff against a base config.
+            'operations': dict(self.operations),
+            'edited': self.operations.get('EDIT', 0),
             'name_count': len(names),
             'names': names[:MAX_NAMES_PER_TYPE],
             'names_truncated': max(0, len(names) - MAX_NAMES_PER_TYPE),
@@ -342,10 +368,14 @@ def parse_export(raw):
     report = ScrubReport()
     accumulators = {}
     operations = {}
+    structural = {}
+    entry_keys = set()
     untyped = 0
     unreadable = 0
 
-    for entry in entries:
+    for position, entry in enumerate(entries):
+        if isinstance(entry, dict):
+            entry_keys.update(str(k) for k in entry)
         raw_type, operation, payload = _split_entry(entry)
         if payload is None:
             unreadable += 1
@@ -359,10 +389,24 @@ def parse_export(raw):
         if operation:
             operations[str(operation)] = operations.get(str(operation), 0) + 1
 
+        clean = scrub(payload, report)
+
         acc = accumulators.get(obj_type)
         if acc is None:
             acc = accumulators[obj_type] = _TypeAccumulator(obj_type)
-        acc.add(scrub(payload, report), path_name)
+        acc.add(clean, path_name, operation)
+
+        if obj_type in STRUCTURAL_TYPES:
+            kept = structural.setdefault(obj_type, [])
+            if len(kept) < MAX_STRUCTURAL_OBJECTS:
+                # `position` is kept because the export states no parent for
+                # per-service objects: a `website-profile` entry does not say
+                # which service it belongs to. File order is the only link
+                # available, so the report must be able to reason about it —
+                # and say that it is doing so.
+                kept.append({'position': position, 'name': path_name,
+                             'operation': str(operation) if operation else None,
+                             'payload': clean})
 
     types = sorted((a.to_dict() for a in accumulators.values()),
                    key=lambda t: (-t['count'], t['type']))
@@ -391,6 +435,11 @@ def parse_export(raw):
             'unreadable_entries': unreadable,
             'other_top_level_keys': sorted(extras),
             'other_top_level_sections': extras,
+            # Every key seen on a config entry. Settles whether entries carry
+            # a parent reference beyond type/operation/payload — which decides
+            # whether per-service objects can be attributed to their service
+            # by anything better than file order.
+            'entry_keys': sorted(entry_keys),
         },
         'appliance_version': find_version(doc),
         'operations': sorted(
@@ -404,5 +453,7 @@ def parse_export(raw):
         'adaptive_count': sum(t['adaptive'] for t in types),
         'configured_count': sum(t['configured'] for t in types),
         'types': types,
+        # Full payloads for the handful of types the report is built from.
+        'structural': structural,
         'secrets': report.to_dict(),
     }

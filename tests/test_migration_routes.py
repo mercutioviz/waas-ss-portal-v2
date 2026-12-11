@@ -295,6 +295,91 @@ class TestReport:
         assert logged_in_client.get('/migration/9999/report').status_code == 404
 
 
+class TestAssessmentRendering:
+    """End-to-end: upload an export shaped like the real one and read the
+    rendered page. Templates are not type-checked, so this is the only thing
+    that catches a field the report builds but the page names wrongly."""
+
+    EXPORT_WITH_BLOCKER = {
+        'Metadata': {'firmware_version': '12.3.0.011'},
+        'config': [
+            {'type': 'services', 'operation': 'CREATE', 'payload': {
+                'name': 'web-443', 'ip-address': '10.0.0.1', 'port': '443',
+                'type': 'HTTPS', 'certificate': 'wildcard', 'status': 'On'}},
+            {'type': 'services', 'operation': 'CREATE', 'payload': {
+                'name': 'web-80', 'ip-address': '10.0.0.1', 'port': '80',
+                'type': 'HTTP', 'status': 'On'}},
+            {'type': 'website-profile', 'operation': 'EDIT', 'payload': {
+                'allowed-domains': ['app.example.com', '*.example.com']}},
+            {'type': 'authentication', 'operation': 'EDIT', 'payload': {
+                'authentication-service': 'internal',
+                'password-expired-url': '/expired'}},
+            {'type': 'snmp', 'operation': 'CREATE', 'payload': {'enabled': 'Yes'}},
+            {'type': 'parameter-profiles', 'operation': 'CREATE', 'payload': {
+                'name': 'adaptive_parameter_abc123'}},
+            {'type': 'action-policies/sql-injection', 'operation': 'EDIT',
+             'payload': {'action': 'Deny'}},
+        ],
+    }
+
+    def _upload(self, client):
+        raw = json.dumps(self.EXPORT_WITH_BLOCKER).encode()
+        client.post('/migration/upload', data=upload_bytes(raw),
+                    content_type='multipart/form-data')
+        return MigrationAssessment.query.one()
+
+    def test_report_names_the_authentication_blocker(self, logged_in_client):
+        a = self._upload(logged_in_client)
+        resp = logged_in_client.get(f'/migration/{a.id}/report')
+        assert resp.status_code == 200
+        body = resp.data.decode()
+        assert 'Authentication' in body
+        assert 'No WaaS equivalent' in body or 'Blockers' in body
+        assert a.result['headline']['blockers'] >= 1
+
+    def test_report_shows_the_application_range(self, logged_in_client):
+        a = self._upload(logged_in_client)
+        resp = logged_in_client.get(f'/migration/{a.id}/report')
+        # Two services on one VIP collapse to one application.
+        assert a.result['sizing']['floor'] == 1
+        assert a.result['sizing']['ceiling'] == 2
+        assert b'applications' in resp.data
+
+    def test_report_does_not_report_snmp_as_a_loss(self, logged_in_client):
+        a = self._upload(logged_in_client)
+        assert 'snmp' in [q['type'] for q in a.result['not_applicable']]
+        for section in a.result['sections']:
+            assert 'snmp' not in [f['type'] for f in section['findings']]
+
+    def test_adaptive_objects_are_netted_out(self, logged_in_client):
+        a = self._upload(logged_in_client)
+        assert a.result['learned']
+        assert a.inventory['adaptive_count'] == 1
+
+    def test_private_key_field_survives_scrubbing(self, logged_in_client):
+        """Regression: the first scrubber ate allow_private_key_export."""
+        export = json.loads(json.dumps(self.EXPORT_WITH_BLOCKER))
+        export['config'].append({
+            'type': 'certificates', 'operation': 'CREATE', 'payload': {
+                'name': 'wildcard', 'allow_private_key_export': 'No',
+                'signed_certificate': ''}})
+        logged_in_client.post('/migration/upload',
+                              data=upload_bytes(json.dumps(export).encode()),
+                              content_type='multipart/form-data')
+        a = MigrationAssessment.query.one()
+        assert a.result['tls']['no_private_key'] == ['wildcard']
+
+    def test_report_is_rebuilt_when_absent(self, logged_in_client, db):
+        """The assessment is a pure function of the inventory, so an improved
+        capability table reaches assessments already on file."""
+        a = self._upload(logged_in_client)
+        a.result_data = None
+        db.session.commit()
+        resp = logged_in_client.get(f'/migration/{a.id}/report')
+        assert resp.status_code == 200
+        assert db.session.get(MigrationAssessment, a.id).result is not None
+
+
 class TestDelete:
     def test_removes_the_row(self, logged_in_client, db, user):
         a = make_assessment(db, user)
