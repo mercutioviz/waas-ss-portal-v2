@@ -1,0 +1,210 @@
+"""Migration Assessment — appliance config export → WaaS readiness report.
+
+Routes:
+
+    GET  /migration/                      upload form + this user's assessments
+    POST /migration/upload                parse an export, persist, redirect
+    GET  /migration/<id>/report           the assessment
+    GET  /migration/<id>/inventory.json   the scrubbed inventory, as data
+    POST /migration/<id>/delete           remove an assessment
+
+This module does all the Flask work — upload handling, persistence, rendering —
+and hands plain bytes to `app/migration/`, which holds the parsing and (from
+phase 2) the judgement. Same split as `app/routes/consolidation.py` /
+`app/consolidation/`.
+
+**No WaaS account is involved.** A migration assessment is what an SA runs
+before the customer has one, so there is no `account_id` anywhere here and no
+`WaasClient` is constructed. Nothing in this blueprint touches a customer's
+WaaS account, or the network at all.
+
+**The uploaded file is never written to disk.** It is read from the
+`FileStorage` in memory, parsed, and dropped; only the scrubbed inventory is
+persisted. `UPLOAD_FOLDER` is deliberately not used.
+
+Phase 1 reports the object inventory and stops short of judging it — see
+`docs/MIGRATION_ASSESSMENT.md` §1 for why the capability table cannot be
+written until a real export has been inventoried.
+"""
+import hashlib
+import logging
+
+from flask import (Blueprint, abort, current_app, flash, jsonify, redirect,
+                   render_template, request, url_for)
+from flask_babel import gettext as _
+from flask_login import current_user, login_required
+from werkzeug.utils import secure_filename
+
+from app import db, limiter
+from app.forms import ApplianceConfigUploadForm
+from app.migration import MigrationParseError, parse_export
+from app.models import AuditLog, MigrationAssessment
+
+bp = Blueprint('migration', __name__, url_prefix='/migration')
+
+logger = logging.getLogger(__name__)
+
+#: Shown in the history list and on the report.
+MAX_HISTORY = 25
+
+
+@bp.before_request
+def allow_large_uploads():
+    """Raise the body-size ceiling for this blueprint only.
+
+    An appliance config export runs to tens of megabytes — far past the 16MB
+    `MAX_CONTENT_LENGTH` that suits certificate uploads. Raising that global
+    would hand every endpoint in the portal a ceiling it has no use for, so
+    the limit is lifted per-request here instead. Flask 3.1 makes
+    `request.max_content_length` settable for exactly this.
+
+    This must run before anything touches `request.form` or `request.files`,
+    since the limit is enforced when the body is parsed, not when it arrives.
+    It does: the only app-level `before_request` is `resolve_current_account`,
+    which reads the session, and there is no global `CSRFProtect` parsing the
+    form ahead of the view. If one is ever added, it will run *before* this
+    hook — app-level hooks precede blueprint ones — and uploads over 16MB will
+    start failing again with no change here.
+
+    nginx has its own ceiling and rejects a large body before Flask ever sees
+    it; `client_max_body_size` in `deploy/nginx/` is the matching half.
+    """
+    request.max_content_length = current_app.config['MIGRATION_MAX_UPLOAD_BYTES']
+
+
+def _get_assessment_for_user(assessment_id):
+    """Owner-only lookup. These exports are the most sensitive artefact the
+    portal handles, so there is no sharing path — not even a read-only one."""
+    return MigrationAssessment.query.filter_by(
+        id=assessment_id, user_id=current_user.id).first_or_404()
+
+
+@bp.route('/')
+@login_required
+def index():
+    form = ApplianceConfigUploadForm()
+    assessments = (MigrationAssessment.query
+                   .filter_by(user_id=current_user.id)
+                   .order_by(MigrationAssessment.created_at.desc())
+                   .limit(MAX_HISTORY).all())
+    return render_template('migration/index.html',
+                           form=form, assessments=assessments)
+
+
+@bp.route('/upload', methods=['POST'])
+@login_required
+@limiter.limit('10 per minute')
+def upload():
+    form = ApplianceConfigUploadForm()
+    if not form.validate_on_submit():
+        for field, errors in form.errors.items():
+            for error in errors:
+                flash(error, 'danger')
+        return redirect(url_for('migration.index'))
+
+    storage = form.config_file.data
+    raw = storage.read()
+    if not raw:
+        flash(_('That file is empty.'), 'danger')
+        return redirect(url_for('migration.index'))
+
+    try:
+        inventory = parse_export(raw)
+    except MigrationParseError as exc:
+        # The parser writes its messages for the person who uploaded the file,
+        # so show it rather than a generic failure.
+        flash(str(exc), 'danger')
+        return redirect(url_for('migration.index'))
+    except Exception:
+        logger.exception('Unexpected failure parsing appliance config export')
+        flash(_('That file could not be read as an appliance configuration '
+                'export. If it is a Complete Configuration export, this is a '
+                'bug worth reporting.'), 'danger')
+        return redirect(url_for('migration.index'))
+
+    assessment = MigrationAssessment(
+        user_id=current_user.id,
+        source_filename=secure_filename(storage.filename or '') or None,
+        source_bytes=len(raw),
+        source_sha256=hashlib.sha256(raw).hexdigest(),
+        appliance_version=inventory.get('appliance_version'),
+        label=(form.label.data or '').strip() or None,
+    )
+    assessment.inventory = inventory
+    db.session.add(assessment)
+    db.session.commit()
+
+    # `raw` goes out of scope here and is never written anywhere.
+    AuditLog.log(
+        user_id=current_user.id,
+        action='migration_assessment',
+        resource_type='migration_assessment',
+        resource_id=assessment.id,
+        details=(f'Analyzed appliance config export '
+                 f'{assessment.source_filename or "(unnamed)"}: '
+                 f'{inventory.get("object_count", 0)} objects, '
+                 f'{inventory.get("type_count", 0)} types'),
+        ip_address=request.remote_addr,
+    )
+
+    return redirect(url_for('migration.report', assessment_id=assessment.id))
+
+
+@bp.route('/<int:assessment_id>/report')
+@login_required
+def report(assessment_id):
+    assessment = _get_assessment_for_user(assessment_id)
+    inventory = assessment.inventory
+    if not inventory:
+        flash(_('This assessment stored no inventory. Upload the export again.'),
+              'warning')
+        return redirect(url_for('migration.index'))
+
+    return render_template('migration/report.html',
+                           assessment=assessment,
+                           inventory=inventory,
+                           envelope=inventory.get('envelope', {}),
+                           secrets=inventory.get('secrets', {}),
+                           types=inventory.get('types', []))
+
+
+@bp.route('/<int:assessment_id>/inventory.json')
+@login_required
+def inventory_json(assessment_id):
+    """The scrubbed inventory as data.
+
+    The report page renders the same structure, but the format study in
+    `docs/MIGRATION_ASSESSMENT.md` §1 is easier to write against JSON than
+    against HTML, and it is the natural way to hand an inventory to someone
+    working on the parser.
+    """
+    assessment = _get_assessment_for_user(assessment_id)
+    inventory = assessment.inventory
+    if not inventory:
+        abort(404)
+    return jsonify({
+        'assessment': assessment.to_dict(),
+        'inventory': inventory,
+    })
+
+
+@bp.route('/<int:assessment_id>/delete', methods=['POST'])
+@login_required
+def delete(assessment_id):
+    assessment = _get_assessment_for_user(assessment_id)
+    label = assessment.display_label
+
+    AuditLog.log(
+        user_id=current_user.id,
+        action='migration_assessment_delete',
+        resource_type='migration_assessment',
+        resource_id=assessment.id,
+        details=f'Deleted migration assessment {label}',
+        ip_address=request.remote_addr,
+    )
+
+    db.session.delete(assessment)
+    db.session.commit()
+
+    flash(_('Assessment deleted.'), 'success')
+    return redirect(url_for('migration.index'))

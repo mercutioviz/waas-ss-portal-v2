@@ -152,9 +152,27 @@ Flask 3.1 / Python 3.13. Application factory in `app/__init__.py` → `create_ap
 | `traffic` | `/traffic` | Log pulls, cache/crawler/abuse analysis, robots.txt proposals |
 | `traffic_compare` | `/traffic/compare` | Before/after traffic comparison across a config change |
 | `consolidation` | `/consolidation` | Consolidation Advisor — finds apps on one account that could merge into one (`docs/CONSOLIDATION_ADVISOR.md`) |
+| `migration` | `/migration` | Migration Assessment — reads a WAF appliance config export and reports what moving it to WaaS takes (`docs/MIGRATION_ASSESSMENT.md`) |
 
 Note the registration order for the two traffic blueprints: `traffic` owns `/traffic`
 and `traffic_compare` owns the more specific `/traffic/compare`.
+
+`migration` is the only blueprint that is not account-scoped: a migration assessment
+is run before the customer has a WaaS account, so it builds no `WaasClient` and makes
+no network calls at all.
+
+### Running `flask db`
+
+```bash
+SKIP_DB_INIT=1 FLASK_APP=run.py flask db upgrade
+```
+
+**Both variables are required.** `SKIP_DB_INIT=1` disables the eager `create_all()`
+in `create_app()`. `FLASK_APP=run.py` matters just as much and is easier to miss:
+with it unset, Flask's CLI auto-detects `wsgi.py`, whose module-level
+`db.create_all()` runs *outside* that guard. The tables then already exist when
+Alembic runs, and the migration dies on `table ... already exists` after SQLite's
+non-transactional DDL has already left a partial table behind.
 
 **Key modules:**
 - `app/waas_client.py` — `WaasClient` wrapping WaaS v2 + v4

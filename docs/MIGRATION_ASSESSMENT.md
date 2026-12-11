@@ -1,0 +1,349 @@
+# Migration Assessment — appliance config → WaaS readiness report
+
+An SA asked "how hard will this migration be?" has no instrument today. This
+feature takes a Barracuda WAF appliance's exported configuration and answers the
+four questions that decide the project: how many WaaS applications it becomes,
+what the caveats are, what the TLS situation is, and what the appliance is doing
+that WaaS has no equivalent for.
+
+**It is not an importer.** WaaS already ships `Resources → Appliance Config
+Import`, which takes the same JSON export and creates the applications. That
+path is supported and this feature does not compete with it. What is missing is
+everything *before* you commit: sizing, caveats, certificate readiness, and a
+named list of what the native importer will leave behind. This is a scoping
+instrument for the conversation that happens before a WaaS account exists.
+
+Read-only at every phase. No WaaS writes, no application creation, no
+certificate upload. See the development plan for the full design.
+
+---
+
+## 0. Status
+
+| Phase | Scope | State |
+|-------|-------|-------|
+| 1 | Upload, parser, scrubber, object inventory report | **done** |
+| 0 | Format study against a real export (§1) | **done** — one export, 12.3.0.011 |
+| 2 | Capability table, sizing, TLS section, effort headline (§2) | next; WaaS side researched |
+| 3 | Tier arithmetic, live hostname probe, shareable report | not started |
+
+Phase 1 was built before phase 0 deliberately, inverting the plan's order. The
+format study needs a real export in hand, and the natural way to hand one over
+is the feature itself — so phase 1 is written to *describe* an unfamiliar file
+rather than validate a guessed schema. Upload an export at `/migration/` and
+its report is the raw material §1 gets written from. `GET
+/migration/<id>/inventory.json` returns the same inventory as data.
+
+What phase 1 does **not** do is judge anything: no application count, no
+caveats, no effort rating. Those need the capability table, and the capability
+table needs §1.
+
+---
+
+## 1. What the export actually contains
+
+Written against a real export: a **16.4 MB Complete Configuration from a test
+unit on firmware 12.3.0.011**, filename
+`BAR-WAF_894080_12.3.0.011_2026-12-11_08-22-52_-C-Full_Export.json`. One file
+is one data point — treat anything below marked *(single sample)* as provisional
+until a second export confirms it.
+
+### 1.1 Envelope — confirmed
+
+```json
+{"Metadata": {...}, "config": [{"type": ..., "operation": ..., "payload": {...}}, ...]}
+```
+
+17,079 entries, all well-formed: no untyped and no unreadable entries. The
+documented shape holds. `Metadata` sits beside `config` and is where the
+appliance records its own provenance — the parser reads the firmware version
+from there, having found nothing version-like at the top level.
+
+Operations are **not** all `CREATE`:
+
+| Operation | Count |
+|---|---|
+| `CREATE` | 14,004 |
+| `EDIT` | 3,075 |
+
+`EDIT` is worth more than it looks. An export records factory-default objects
+as `CREATE` and operator-modified ones as `EDIT`, which makes `EDIT` a direct
+signal for *"a human changed this"* — exactly the evidence-weighting §2 needs,
+without having to diff against a base config.
+
+### 1.2 `type` is a path, not a type
+
+The single most consequential finding. Entries carry values like:
+
+```
+action-policies/DOCTYPE-element
+internal-attack-patterns/log4j-rce-vulnerability
+```
+
+The segment after the `/` names the **object**, not a kind of object. Read
+naively, this export holds 441 types; split on `/`, it holds **107**, and
+`action-policies` alone accounts for 242 of the phantom ones. Since §2's
+capability table is keyed on these strings, getting it wrong would have meant
+242 table entries for a single concept. `split_type_path` in `parse.py` handles
+this; `tests/test_migration_parse.py::TestTypePathSplit` pins it.
+
+### 1.3 Most of the file is machine-learned, not configured
+
+| | Objects |
+|---|---|
+| `parameter-profiles` | 11,666 |
+| `url-profiles` | 1,932 |
+| Everything else | ~3,500 |
+
+Those two types are named `adaptive_parameter_<hash>` and
+`adaptive_url_<hash>` — output of the appliance's adaptive profiling, learned
+by watching traffic rather than configured by anyone.
+
+**This reframes the whole feature.** "17,079 objects to migrate" describes a
+terrifying project; the number that represents decisions a human made is an
+order of magnitude smaller, and WaaS rebuilds learned profiles by observing
+traffic rather than importing them. The parser counts `adaptive` and
+`configured` separately per type, and the report leads with the split.
+
+### 1.4 The shape of this unit *(single sample)*
+
+| Type | Count | What it anchors |
+|---|---|---|
+| `services` | 5 | VIP:port listeners — the sizing input |
+| `servers` | 6 | back-end origins |
+| `security-policies` | 11 | named policies, shared across services |
+| `certificates` | 5 | with the public cert inline |
+| `vsites` | 1 | `default` |
+| `service-groups` | 2 | |
+
+Counts cluster tellingly: types appearing **5×** are per-service
+(`authentication`, `basic-security`, `caching`, `url-policies`,
+`website-profile`, `ssl-client-authentication`…), **11×** are per-security-policy
+(`client-profile`, `cloaking`, `cookie-security`, `request-limits`,
+`url-protection`…), and **6×** are per-server (`in-band-health-checks`,
+`connection-pooling`, `ssl-policy`). That cardinality is how the parser can
+attribute an object to its parent without the export stating the relationship.
+
+A `services` payload carries no hostname — it is `ip-address` + `port` +
+`certificate` + `group` + `vsite`:
+
+```json
+{"name": "WEB-P-02-443-Sandbox", "ip-address": "172.30.1.8", "port": "443",
+ "type": "HTTPS", "certificate": "sb_enxt_ex20270102", "group": "Sandbox",
+ "vsite": "default", "status": "On"}
+```
+
+**Hostnames live in `website-profile.allowed-domains`** (and again in
+`url-policies.host` and `url-profiles.referrers-for-the-url-profile`):
+
+```json
+{"allowed-domains": ["centene.sb.evolvenxt.com",
+                     "centeneazure.sb.evolvenxt.com", "*sb.evolvenxt.com"]}
+```
+
+That is the join the sizing model in §3 needs: service → website-profile →
+hostnames → WaaS application.
+
+### 1.5 Certificates — the public half is fully present
+
+`certificates.signed_certificate` is **base64-wrapped PEM** and decodes
+cleanly, so CN, SANs and expiry are all derivable without contacting anything.
+`allow_private_key_export` is a `"Yes"`/`"No"` string on the same object, which
+answers the §4 question directly rather than by inference.
+
+### 1.6 Secrets
+
+Eight values arrived in Barracuda's `{"encrypted": "true", "value": "c:…"}`
+wrapper. Genuine secret-bearing field names in this export are few:
+`password`, `secret-key`, `policy-sas-key`, `cloud-syslog-token`, and `key`
+(30 occurrences, certificate material).
+
+The first scrubber redacted **111 values, of which roughly a hundred were
+ordinary settings** — `credential-spraying-blocking-threshold`,
+`csrf-token-validity`, `password-expired-url`, `cors-allow-credentials`,
+`number-of-passwords-to-lookup` — because it matched `pass`, `token` and
+`credential` as substrings. Worst of all it ate `allow_private_key_export`,
+the one field §4 turns on. It now matches whole names and suffixes, never
+redacts booleans or numbers, and carries a short allowlist of settings observed
+being wrongly caught. `tests/test_migration_scrub.py` pins every one of those
+names in both directions.
+
+This is the designed failure mode working: because redaction keeps the field
+*name*, the over-redaction was visible in the first report rather than silent.
+
+---
+
+## 2. The WaaS side of the capability table
+
+The capability table maps each appliance object type to a verdict: `CARRIED`
+(WaaS does this, the native importer brings it), `RESHAPED` (WaaS does this
+differently — migration work, not loss), `NO_EQUIVALENT` (a real gap), or
+`NOT_APPLICABLE` (meaningless in a cloud service, and must never be reported as
+a loss — counting VLANs and HA pairs as gaps would score every appliance
+"complex" and make the report worthless).
+
+The left-hand column needs §1. The right-hand column does not, so it was
+settled first, against the v4 OpenAPI spec extracted per `CLAUDE.md`:
+
+```bash
+curl -s "https://api.waas.barracudanetworks.com/v4/swagger/?format=openapi" -o v4sw.html
+grep -o '"tags": \["[^"]*"\]' v4sw.html | sed 's/"tags": \["//;s/"\]//' | sort -u
+```
+
+### 2.1 Corrections to the provisional gap list
+
+Three features assumed to be gaps are not. Recording the corrections because
+each was a plausible guess, and plausible guesses are how a table like this
+rots:
+
+| Assumed | Actually | Evidence |
+|---|---|---|
+| Caching/compression profiles have no equivalent | **CARRIED** | `App \| Caching and Compression`; `CachingCompressionSchema` carries `file_extensions`, `caching_max_size`/`min_size`, `expiry_age`, header-ignore flags |
+| LB algorithms and health checks have no equivalent | **CARRIED**, with a mapping caveat | `App \| Load Balancing`; `LoadBalancing.algorithm` enum is `Round Robin`, `Weighted Round Robin`, `Least Requests`, `Geo Load Balanced`, plus failover and cookie/source-IP persistence |
+| Custom attack definitions and patterns have no equivalent | **RESHAPED** | `AppGroup \| Attack Types`, `Internal Patterns`, `Custom Parameter Classes`, `Input Types`, `Custom Identity Theft Type` — present, but scoped to the **app group**, not the application |
+
+Load balancing is the model for how this table should behave: do not emit
+"WaaS supports load balancing" or "WaaS doesn't". Map the appliance's configured
+algorithm against that four-value enum and emit a finding **only** for a service
+whose algorithm has no counterpart. Evidence-weighted, per object, with the
+service named.
+
+### 2.2 The confirmed gap: end-user authentication
+
+WaaS v4 has **no authentication or access-control surface**. There is no tag for
+it, and `radius`, `saml`, `kerberos`, `oauth` and `access_control` do not appear
+anywhere in either spec.
+
+> **A grep for `ldap` returns 7 hits in v4 and will mislead you.** Every one of
+> them is `ldap_injection` — an attack type within security policy, alongside
+> `remote_file_inclusion` and `python_php_attacks`. It is protection *against*
+> LDAP injection, not authentication *via* LDAP.
+
+Likewise `client_certificate` (3 hits) is about the **back-end** connection —
+it sits beside `validate_server_certificate`, `ca_certificate`,
+`client_private_key` and `key_passphrase`, i.e. the certificate WaaS presents to
+the origin. It is not client-certificate authentication of end users.
+
+So an appliance using LDAP/RADIUS/SAML/Kerberos access control, or client-
+certificate authentication of users, is doing something WaaS cannot do. For
+affected services this is the single largest migration finding, and it needs to
+surface in the headline rather than in a table a reader might scroll past.
+
+`App | Trusted CA` exists and has not yet been examined; it may cover part of
+the client-certificate story. **Unverified — do not write a verdict for client
+certificate authentication until it has been read.**
+
+### 2.3 The WaaS v4 surface, for reference
+
+The tag groups the capability table's right-hand column draws on:
+
+**Per application** — App Profiles, Applications, Backend Connectivity Test,
+Basic Security, Blocked Bots, CDN, Caching and Compression, Clickjacking
+Protection, Client Evaluation, Comment Spam, Cookie Security, DDoS, Data Theft
+Protection, Endpoints, Form Spam, Header Allow Deny, IP Reputation, JWT
+Validation, Json Security, LLM Security, Load Balancing, Locked Out Client
+IPs/FPs, Log Servers, Logs, Parameter Protection, Rate Control Pools, Referer
+Spam, Request Limits, Request Rewrite, Response Body Rewrite, Response Cloaking,
+Response Pages, Response Rewrite, SNI Certificate, Sensitive Parameters,
+Servers, Slow Client Prevention, Snapshot, Suspicious IPs, Tarpit Profile,
+Traffic Rules, Troubleshooting Tools, Trusted CA, Trusted Hosts, Url Access and
+Redirects, Url Encryption, Url Normalization, Url Protection, Url Translation,
+Violation Responses, Web Scraping, XML Protection.
+
+**Per app group** — App Groups, Attack Types, Attackdef Settings, Custom
+Identity Theft Type, Custom Parameter Classes, Datapath Options, Import and
+Export, Input Types, Internal Patterns, Snapshots, XML Validation.
+
+**Per account** — API Keys, Account Settings, Audit Logs, Containers, Datapath
+Options, FUP Usage, Roles, SOAP Validations, Session Recording, Users, WSI
+Profile, XML Validation. Plus DNS Zones.
+
+Note `/app_groups/{app_group_name}/import/` and `/export/` — an app-group-level
+config transfer, distinct from the appliance import in the WaaS UI. Not yet
+examined; may be relevant to phase 3.
+
+---
+
+## 3. Sizing — why the answer is a range
+
+The app count is the number the customer gets quoted on, so a single confident
+figure would be a lie. The report gives a floor and a ceiling with the reason
+for each grouping decision.
+
+The mapping is not one-service-to-one-application:
+
+- An appliance **Service** is a VIP:port listener. The HTTP service and the
+  HTTPS service for one hostname are two services and **one** WaaS application.
+- A Service can carry multiple **content/rule groups**, each host- or URL-matched
+  with its own server pool. Those are separate applications unless they share a
+  backend.
+- A WaaS application is, in practice, a set of hostnames sharing a backend pool
+  and an app-wide policy.
+
+This is the Consolidation Advisor's clustering run in reverse: that feature asks
+"which of these applications could be one?", this asks "how few applications can
+express this appliance?". The four app-wide sections in
+`app/consolidation/facts.py:APP_WIDE_SECURITY_KEYS` are the same ones that block
+grouping here, and that constant is directly reusable.
+
+---
+
+## 4. TLS — the private key is the headline
+
+Barracuda omits private keys from the export unless *Allow Private Key Export*
+was set to Yes on the appliance. The common case is therefore an export that
+looks complete and carries no usable key material at all. Finding that out on
+migration day is the most expensive surprise this feature exists to prevent, so
+it belongs above the fold rather than in the certificate table.
+
+Per hostname the report resolves to one of: key present (upload PEM/PFX), key
+absent (re-export with private keys enabled, or reissue), self-signed (replace),
+or no certificate (candidate for a WaaS-managed certificate).
+
+---
+
+## 5. Upload limits
+
+A real export is tens of megabytes, which trips two separate ceilings. Both
+must be raised together, and they are easy to confuse because only one of them
+produces an error the app can explain.
+
+| Limit | Where | Value |
+|---|---|---|
+| `client_max_body_size` | `deploy/nginx/v2.ssportal.waaslab.com`, server level | `128m` |
+| `MIGRATION_MAX_UPLOAD_BYTES` | `config.py`, applied per-request | 128 MB |
+| `MAX_CONTENT_LENGTH` | `config.py`, every other endpoint | 16 MB, unchanged |
+
+nginx's default is **1m**, which is what rejected the first real export — with
+nginx's own 413 page, before the request reached Flask at all. If uploads fail
+with a 413 that carries no portal styling, that is the half to check.
+
+The Flask side is raised **per blueprint, not globally**: `/migration/` lifts
+its own ceiling in a `before_request` hook (Flask 3.1 makes
+`request.max_content_length` settable), so no other endpoint inherits a limit
+it has no use for. The hook has one fragility worth knowing about — it must run
+before anything parses the form, and app-level `before_request` hooks run
+*before* blueprint ones. There is no global `CSRFProtect` today; adding one
+would silently reintroduce the 16MB cap here.
+
+**The binding constraint is wall clock, not bytes.** Gunicorn runs a single
+gevent worker (`workers = 1`), so parsing blocks the entire portal. Measured on
+this host:
+
+| Export size | `json.loads` | Full `parse_export` |
+|---|---|---|
+| 21 MB | 0.33 s | 1.2 s |
+| 62 MB | 0.97 s | 3.5 s |
+
+So 128 MB is roughly a seven-second stall. That is tolerable for a deliberate,
+rate-limited action and is the reason not to set the ceiling much higher. Note
+the scrub-and-inventory walk costs about three times the JSON decode, so the
+figure to watch when tuning is the right-hand column.
+
+---
+
+## 6. Out of scope, at every phase
+
+Creating WaaS applications, uploading certificates, or any write to a customer
+account. The native Appliance Config Import is the supported execution path.
+This feature's job is to make the decision to use it an informed one.

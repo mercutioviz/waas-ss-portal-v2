@@ -1,0 +1,293 @@
+{% extends "base.html" %}
+{% from "macros/page.html" import breadcrumbs %}
+{% block title %}{{ assessment.display_label }} — {{ _('Migration Assessment') }}{% endblock %}
+
+{% block breadcrumbs %}
+{{ breadcrumbs([
+    (_('Dashboard'), url_for('main.dashboard')),
+    (_('Migration Assessment'), url_for('migration.index')),
+    (assessment.display_label, None)
+]) }}
+{% endblock %}
+
+{% block content %}
+<div class="mt-4 mb-3 d-flex justify-content-between align-items-start flex-wrap gap-2">
+    <div>
+        <h2 class="mb-1"><i class="bi bi-box-arrow-in-right"></i> {{ assessment.display_label }}</h2>
+        <p class="text-muted mb-0 small">
+            {% if assessment.source_filename %}{{ assessment.source_filename }} — {% endif %}
+            {{ assessment.source_bytes | filesizeformat }},
+            {{ _('uploaded') }} {{ assessment.created_at | datetime_format }}
+            {% if assessment.appliance_version %}
+            — {{ _('appliance') }} <span class="badge bg-secondary">{{ assessment.appliance_version }}</span>
+            {% endif %}
+        </p>
+        {% if assessment.source_sha256 %}
+        <p class="text-muted mb-0 small font-monospace">sha256 {{ assessment.source_sha256[:16] }}…</p>
+        {% endif %}
+    </div>
+    <div>
+        <a href="{{ url_for('migration.inventory_json', assessment_id=assessment.id) }}"
+           class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-filetype-json"></i> {{ _('Inventory as JSON') }}</a>
+    </div>
+</div>
+
+<div class="alert alert-info">
+    <i class="bi bi-info-circle"></i>
+    <strong>{{ _('Phase 1: inventory only.') }}</strong>
+    {{ _('This describes what is in the export. It does not yet judge it — the
+         application count, caveats and feature-parity verdicts need a capability
+         table keyed on the object types below, which is written once real exports
+         have been inventoried. This page is how that gets written.') }}
+</div>
+
+{% if not envelope.get('recognised') %}
+<div class="alert alert-warning">
+    <i class="bi bi-exclamation-triangle"></i>
+    <strong>{{ _('Unfamiliar file shape.') }}</strong>
+    {{ envelope.get('detail') }}
+    {{ _('It was inventoried anyway, on a best-effort basis — treat the counts below
+         with care, and check that nothing was missed.') }}
+</div>
+{% endif %}
+
+<div class="row g-3 mb-4">
+    {% set stats = [
+        (_('Configured objects'), inventory.get('configured_count', 0), 'bi-sliders'),
+        (_('Learned (adaptive)'), inventory.get('adaptive_count', 0), 'bi-robot'),
+        (_('Object types'), inventory.get('type_count', 0), 'bi-tags'),
+        (_('Values redacted'), secrets.get('total_redacted', 0), 'bi-shield-lock')
+    ] %}
+    {% for label, value, icon in stats %}
+    <div class="col-6 col-lg-3">
+        <div class="card h-100">
+            <div class="card-body text-center">
+                <div class="text-muted small"><i class="bi {{ icon }}"></i> {{ label }}</div>
+                <div class="fs-3">{{ value }}</div>
+            </div>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+
+{% if inventory.get('adaptive_count') %}
+<div class="alert alert-secondary">
+    <i class="bi bi-robot"></i>
+    <strong>{{ _('%(n)s of %(total)s objects are adaptive profiling output.',
+                 n=inventory.get('adaptive_count'),
+                 total=inventory.get('object_count')) }}</strong>
+    {{ _('These were learned by the appliance watching traffic, not configured by
+         anyone — WaaS rebuilds them by learning against your traffic rather than
+         importing them. The migration surface is the configured count, not the
+         total, and the difference is usually an order of magnitude.') }}
+</div>
+{% endif %}
+
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-file-earmark-code"></i> {{ _('File structure') }}</div>
+    <div class="card-body">
+        <dl class="row mb-0 small">
+            <dt class="col-sm-3">{{ _('Envelope') }}</dt>
+            <dd class="col-sm-9">
+                <code>{{ envelope.get('kind') }}</code> — {{ envelope.get('detail') }}
+            </dd>
+
+            <dt class="col-sm-3">{{ _('Top-level keys') }}</dt>
+            <dd class="col-sm-9">
+                {% for key in envelope.get('top_level_keys', []) %}
+                <code>{{ key }}</code>{% if not loop.last %}, {% endif %}
+                {% else %}
+                <span class="text-muted">{{ _('none') }}</span>
+                {% endfor %}
+            </dd>
+
+            {% if inventory.get('operations') %}
+            <dt class="col-sm-3">{{ _('Operations') }}</dt>
+            <dd class="col-sm-9">
+                {% for op in inventory.get('operations') %}
+                <span class="badge bg-light text-dark border">{{ op.operation }} × {{ op.count }}</span>
+                {% endfor %}
+            </dd>
+            {% endif %}
+
+            {% if envelope.get('untyped_entries') or envelope.get('unreadable_entries') %}
+            <dt class="col-sm-3">{{ _('Anomalies') }}</dt>
+            <dd class="col-sm-9">
+                {% if envelope.get('untyped_entries') %}
+                <div>{{ envelope.get('untyped_entries') }} {{ _('entries carried no type and are grouped as (untyped).') }}</div>
+                {% endif %}
+                {% if envelope.get('unreadable_entries') %}
+                <div>{{ envelope.get('unreadable_entries') }} {{ _('entries could not be read at all.') }}</div>
+                {% endif %}
+            </dd>
+            {% endif %}
+
+            {% for key, body in (envelope.get('other_top_level_sections') or {}).items() %}
+            <dt class="col-sm-3"><code>{{ key }}</code></dt>
+            <dd class="col-sm-9">
+                <pre class="small bg-light border rounded p-2 mb-0"
+                     style="max-height: 14rem; overflow: auto;">{{ body }}</pre>
+            </dd>
+            {% endfor %}
+        </dl>
+    </div>
+</div>
+
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-shield-lock"></i> {{ _('What was stripped') }}</div>
+    <div class="card-body">
+        <p class="small text-muted">
+            {{ _('Values removed before anything was stored. The field names are kept —
+                 knowing a type has a bind_password field is useful; the value never is.') }}
+        </p>
+        {% if secrets.get('encrypted_wrappers') %}
+        <p class="mb-2">
+            <span class="badge bg-warning text-dark">{{ secrets.get('encrypted_wrappers') }}</span>
+            {{ _('values the appliance itself marked as encrypted.') }}
+        </p>
+        {% endif %}
+        {% if secrets.get('redacted_keys') %}
+        <div class="d-flex flex-wrap gap-1">
+            {% for entry in secrets.get('redacted_keys') %}
+            <span class="badge bg-light text-dark border font-monospace">
+                {{ entry.key }} × {{ entry.count }}</span>
+            {% endfor %}
+        </div>
+        {% elif not secrets.get('encrypted_wrappers') %}
+        <p class="text-muted mb-0">{{ _('Nothing matched a secret field name. Worth a second look — an appliance config usually holds some.') }}</p>
+        {% endif %}
+    </div>
+</div>
+
+<div class="card">
+    <div class="card-header">
+        <i class="bi bi-tags"></i> {{ _('Object types') }}
+        <span class="text-muted small">{{ _('— the keys the capability table gets written against') }}</span>
+    </div>
+    {% if types %}
+    <div class="table-responsive">
+        <table class="table table-hover mb-0 align-middle">
+            <thead>
+                <tr>
+                    <th>{{ _('Type') }}</th>
+                    <th class="text-end">{{ _('Configured') }}</th>
+                    <th class="text-end">{{ _('Learned') }}</th>
+                    <th class="text-end">{{ _('Named') }}</th>
+                    <th class="text-end">{{ _('Fields') }}</th>
+                    <th>{{ _('Nested objects') }}</th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for t in types %}
+                <tr>
+                    <td><code>{{ t.type }}</code></td>
+                    <td class="text-end">{{ t.configured }}</td>
+                    <td class="text-end">
+                        {% if t.adaptive %}
+                        <span class="text-muted">{{ t.adaptive }}</span>
+                        {% else %}<span class="text-muted">—</span>{% endif %}
+                    </td>
+                    <td class="text-end">
+                        {% if t.name_count %}{{ t.name_count }}
+                        {% else %}<span class="text-muted">—</span>{% endif %}
+                    </td>
+                    <td class="text-end">{{ t.field_count }}</td>
+                    <td>
+                        {% for n in t.nested %}
+                        <span class="badge bg-info text-dark">{{ n.name }}</span>
+                        {% else %}
+                        <span class="text-muted small">—</span>
+                        {% endfor %}
+                    </td>
+                </tr>
+                <tr>
+                    <td colspan="6" class="pt-0">
+                        <details>
+                            <summary class="small text-muted" style="cursor: pointer;">
+                                {{ _('Fields and a sample') }}
+                            </summary>
+                            <div class="mt-2">
+                                {% if t.names %}
+                                <p class="small mb-1">
+                                    <strong>{{ _('Object names') }}</strong>
+                                    {% if t.names_truncated %}
+                                    <span class="text-muted">{{ _('(first %(n)s of %(total)s)',
+                                        n=t.names|length, total=t.name_count) }}</span>
+                                    {% endif %}
+                                </p>
+                                <p class="small mb-3">
+                                    {% for n in t.names %}
+                                    <code>{{ n }}</code>{% if not loop.last %}, {% endif %}
+                                    {% endfor %}
+                                    {% if t.names_truncated %}
+                                    <span class="text-muted">… {{ _('and %(n)s more',
+                                        n=t.names_truncated) }}</span>
+                                    {% endif %}
+                                </p>
+                                {% endif %}
+
+                                <table class="table table-sm table-bordered small mb-3">
+                                    <thead>
+                                        <tr>
+                                            <th>{{ _('Field') }}</th>
+                                            <th>{{ _('Kind') }}</th>
+                                            <th>{{ _('Present') }}</th>
+                                            <th>{{ _('Example') }}</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                    {% for f in t.fields %}
+                                        <tr>
+                                            <td class="font-monospace">{{ f.name }}</td>
+                                            <td class="text-muted">{{ f.kinds | join(', ') }}</td>
+                                            <td>
+                                                {% if f.always %}
+                                                <span class="text-muted">{{ _('always') }}</span>
+                                                {% else %}
+                                                {{ f.present }}/{{ t.count }}
+                                                {% endif %}
+                                            </td>
+                                            <td class="font-monospace text-break">
+                                                {% if f.example is none %}
+                                                <span class="text-muted">—</span>
+                                                {% else %}{{ f.example }}{% endif %}
+                                            </td>
+                                        </tr>
+                                    {% endfor %}
+                                    </tbody>
+                                </table>
+
+                                {% for n in t.nested %}
+                                <p class="small mb-1">
+                                    <strong class="font-monospace">{{ n.name }}</strong>
+                                    {{ _('child keys:') }}
+                                    {% for k in n.child_keys %}
+                                    <code>{{ k }}</code>{% if not loop.last %}, {% endif %}
+                                    {% endfor %}
+                                </p>
+                                {% endfor %}
+
+                                {% if t.sample %}
+                                <p class="small text-muted mb-1">{{ _('First object of this type, as stored:') }}</p>
+                                <pre class="small bg-light border rounded p-2 mb-0"
+                                     style="max-height: 20rem; overflow: auto;">{{ t.sample | tojson(indent=2) }}</pre>
+                                {% endif %}
+                            </div>
+                        </details>
+                    </td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <div class="card-body">
+        <p class="text-muted mb-0">
+            {{ _('No configuration objects were found. Check that this is a Complete
+                 Configuration export rather than an Only Changes one.') }}
+        </p>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}

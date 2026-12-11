@@ -34,6 +34,19 @@ server {
     ssl_certificate /etc/ssl/self-signed/v2.ssportal.waaslab.com.crt;
     ssl_certificate_key /etc/ssl/self-signed/v2.ssportal.waaslab.com.key;
 
+    # Outer ceiling only. nginx's 1m default rejected WAF appliance config
+    # exports for /migration/, which legitimately run to tens of megabytes,
+    # with a 413 the app never saw.
+    #
+    # This is deliberately a server-level value rather than a bigger limit on
+    # a /migration/ location block: splitting it would mean duplicating the
+    # whole proxy_pass stanza below, and nginx is not what protects the other
+    # endpoints anyway. Flask is — MAX_CONTENT_LENGTH holds every endpoint to
+    # 16MB, and only the `migration` blueprint raises its own ceiling, per
+    # request. Keep this value at or above MIGRATION_MAX_UPLOAD_BYTES in
+    # config.py, or nginx rejects what the app would have accepted.
+    client_max_body_size 128m;
+
     # Socket.IO WebSocket proxy
     location /socket.io/ {
         proxy_pass http://unix:/home/admin/waas-ss-portal-v2/waas-portal-v2.sock;
