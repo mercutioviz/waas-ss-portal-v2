@@ -209,7 +209,7 @@
                         </ul>
                     </li>
                     <li class="nav-item dropdown">
-                        <a class="nav-link dropdown-toggle {% if ep.startswith('logs.') or ep.startswith('reports.') or ep.startswith('config_history.') or ep.startswith('review.') or ep.startswith('trial.') or ep.startswith('traffic.') or ep.startswith('consolidation.') %}active{% endif %}"
+                        <a class="nav-link dropdown-toggle {% if ep.startswith('logs.') or ep.startswith('reports.') or ep.startswith('config_history.') or ep.startswith('review.') or ep.startswith('trial.') or ep.startswith('traffic.') or ep.startswith('traffic_advisor.') or ep.startswith('traffic_compare.') or ep.startswith('consolidation.') %}active{% endif %}"
                            href="#" role="button" data-bs-toggle="dropdown" aria-expanded="false">
                             <i class="bi bi-bar-chart"></i> {{ _('Observability') }}
                         </a>
@@ -219,6 +219,11 @@
                             <li><a class="dropdown-item {% if ep.startswith('config_history.') %}active{% endif %}" href="{{ url_for('config_history.list_snapshots') }}"><i class="bi bi-clock-history"></i> {{ _('Config History') }}</a></li>
                             <li><a class="dropdown-item {% if ep.startswith('review.') %}active{% endif %}" href="{{ url_for('review.index') }}"><i class="bi bi-clipboard2-data"></i> {{ _('Account/Config Review') }}</a></li>
                             <li><a class="dropdown-item {% if ep.startswith('trial.') %}active{% endif %}" href="{{ url_for('trial.index') }}"><i class="bi bi-award"></i> {{ _('Trial Report') }}</a></li>
+                            {# Above Traffic Analysis, not after it: the advisor answers
+                               "which application is a pull worth running on?", which is
+                               the step before running one. The menu order is the only
+                               thing that says so. #}
+                            <li><a class="dropdown-item {% if ep.startswith('traffic_advisor.') %}active{% endif %}" href="{{ url_for('traffic_advisor.index') }}"><i class="bi bi-signpost-split"></i> {{ _('Traffic Advisor') }}</a></li>
                             <li><a class="dropdown-item {% if ep.startswith('traffic.') %}active{% endif %}" href="{{ url_for('traffic.index') }}"><i class="bi bi-graph-down-arrow"></i> {{ _('Traffic Analysis') }}</a></li>
                             <li><a class="dropdown-item {% if ep.startswith('traffic_compare.') %}active{% endif %}" href="{{ url_for('traffic_compare.index') }}"><i class="bi bi-arrow-left-right"></i> {{ _('Before/After') }}</a></li>
                             <li><a class="dropdown-item {% if ep.startswith('consolidation.') %}active{% endif %}" href="{{ url_for('consolidation.index') }}"><i class="bi bi-intersect"></i> {{ _('Consolidation Advisor') }}</a></li>
@@ -379,6 +384,7 @@
         {title: {{ _('Config History')|tojson }}, url: {{ url_for('config_history.list_snapshots')|tojson }}, icon: 'clock-history'},
         {title: {{ _('Account/Config Review')|tojson }}, url: {{ url_for('review.index')|tojson }}, icon: 'clipboard2-data'},
         {title: {{ _('Trial Report')|tojson }}, url: {{ url_for('trial.index')|tojson }}, icon: 'award'},
+        {title: {{ _('Traffic Advisor')|tojson }}, url: {{ url_for('traffic_advisor.index')|tojson }}, icon: 'signpost-split'},
         {title: {{ _('Traffic Analysis')|tojson }}, url: {{ url_for('traffic.index')|tojson }}, icon: 'graph-down-arrow'},
         {title: {{ _('New traffic analysis')|tojson }}, url: {{ url_for('traffic.new_pull')|tojson }}, icon: 'cloud-download'},
         {title: {{ _('Consolidation Advisor')|tojson }}, url: {{ url_for('consolidation.index')|tojson }}, icon: 'intersect'},

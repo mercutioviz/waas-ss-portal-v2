@@ -65,6 +65,13 @@
                             <option value="{{ app.name }}">{{ app.name }}</option>
                             {% endfor %}
                         </select>
+                        {# The question this list provokes, answered where it is
+                           asked. On a large account it runs to ~100 options and
+                           nothing about it says which one is worth hours of pull. #}
+                        <div class="form-text">
+                            {{ _('Not sure which?') }}
+                            <a href="{{ url_for('traffic_advisor.index') }}">{{ _('Rank this account by what a pull would find') }}</a>.
+                        </div>
                     </div>
 
                     <div class="mb-3">
