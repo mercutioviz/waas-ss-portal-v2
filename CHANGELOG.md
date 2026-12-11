@@ -8,6 +8,80 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v2.1.1] — 2026-12-11
+
+The Traffic Analysis Advisor, and a redirect that was quietly walking people
+around WaaS.
+
+### Added — Traffic Analysis Advisor (`/traffic/advisor`)
+
+Answers the question the new-analysis form provokes and cannot answer: of an
+account's hundred applications, which is a multi-hour log pull actually worth
+running on? Every application is measured — exact counts from the v4 logs API
+plus the v2 bandwidth report, nothing sampled or extrapolated — and ranked by
+what a pull would find.
+
+- **Two rankings, because they disagree.** On the account this was built
+  against, 16 of 95 applications hold 80% of the bytes and 19 hold 80% of the
+  requests, and they are not the same applications. The largest by requests is
+  7th by bytes; one application at 86,706 requests holds 214 GB at 2.6 MB per
+  response. A single ranking hides whichever one you are not looking at.
+- **Named findings, never a score.** Each carries the count it came from and
+  the analysis layer that would act on it — "analyze this app" without naming
+  the analysis is not advice anyone can follow.
+- **Families.** 32 near-identical sites in one customer's farm are one
+  recommendation, not 32; a family is reported once with its totals pooled and
+  one member named to pull. On the live account this collapsed 95 applications
+  into a worklist that avoided 36 redundant pulls.
+- **A cost model** separating a pull worth running now from one worth sampling,
+  so the report never recommends work it has not priced.
+- Read-only throughout. Nothing is changed on the account and no customer
+  origin is contacted.
+
+Validated end to end against a real 95-application account: 501 counts in
+637s, 151.2M requests, 14,186 GB metered, every application counted.
+
+Reachable from the Observability menu (above Traffic Analysis, since it is the
+step before it), the command palette, a button on the traffic index, and a hint
+under the application picker on the new-analysis form.
+
+### Fixed — redirects were sending visitors around WaaS
+
+Typing a blueprint index without its trailing slash — `/traffic/advisor` —
+returned a 308 to `https://portal.waaslab.com/traffic/advisor/`. That hostname
+resolves to this origin directly, while `ssportal.waaslab.com` and
+`v2.ssportal.waaslab.com` resolve to the WaaS edge, so following the redirect
+moved the browser off the protected path for the rest of its session: no WAF,
+no bot mitigation, no rate limiting, on a certificate covering none of it.
+
+Nothing in nginx redirected. The absolute `Location` was Werkzeug's
+canonical-slash 308 — triggered by every blueprint index, since each is
+registered at `/` under a `url_prefix` — built from a Host header the WaaS edge
+had already rewritten. All ten blueprints did it.
+
+- Redirects within a request are now **relative**, which is stronger than
+  naming the right host: the browser resolves them against the host it actually
+  used, so they survive any rewrite in front of the app.
+- Relativizing is refused for a header that is already relative, one naming a
+  genuinely different host, and a path beginning with `//` — stripping the
+  scheme off `https://host//evil.com` would yield `//evil.com`, an open
+  redirect manufactured by the fix itself.
+- **Password-reset emails had the same bug and worse consequences**, baking the
+  rewritten host into a link that outlives the request. They now name the new
+  `PUBLIC_BASE_URL` setting. (No live links were affected.)
+- Flask's `SERVER_NAME` is *not* the fix: it makes Flask reject every request
+  whose Host does not match, and the Host arriving here is the rewritten one.
+
+### Fixed — the portal recorded the wrong WaaS account
+
+An account whose v2 login lands on a different default account than its v4 API
+key addresses had the wrong account id stored, because verification took
+`accounts_list[0]`. A v2 token is scoped to one account and the scope is sealed
+inside it, so the undocumented `account_id` field on `POST /api_login/` is the
+only way to retarget one. Accounts are now chosen by overlap with the
+applications the v4 key can actually see, and a login matching nothing says so
+instead of silently picking the first.
+
 ### Changed
 
 - The version is now read from a `VERSION` file at the repo root instead of
@@ -15,6 +89,20 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
   template variable are unchanged, so a release bump only has to touch the one
   file. A missing or empty `VERSION` renders as `0.0.0-unknown` rather than
   failing to boot.
+- `CLAUDE.md` gained a standing rule under Hostnames: never build a URL from
+  the incoming Host header.
+
+### Known limitations
+
+- The advisor's report names a representative application to pull but does not
+  link to starting that pull — `traffic.new_pull` cannot yet pre-select an
+  application. Planned as phase 3 in `docs/TRAFFIC_ADVISOR.md`.
+- During the advisor's second stage the scan row's progress counter is only
+  written between stages, so the JSON polling fallback shows a stale number
+  there. Live SocketIO progress is unaffected.
+- `portal.waaslab.com` still resolves to the origin, because the WaaS edge
+  needs it to; the bypass is contained by the host's security group rather
+  than by the application. The fix above stops the portal advertising it.
 
 ## [v2.1.0] — 2026-12-10
 
