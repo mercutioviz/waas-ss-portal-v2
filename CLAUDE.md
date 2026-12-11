@@ -84,6 +84,31 @@ records `$host`, so it is the one to check when hostname routing is in question.
 v2's block also holds `default_server` for `:80` and `:443`. Only one block may, so
 anything that adds a competing `default_server` will make `nginx -t` fail.
 
+**Never build a URL from the incoming Host header.** The names do not resolve
+alike: `ssportal.waaslab.com` and `v2.ssportal.waaslab.com` point at the WaaS
+edge, while `portal.waaslab.com` — the name the edge rewrites Host *to* —
+resolves straight to this origin. So a URL built from the Host a request
+arrived with sends the visitor around WaaS entirely: no WAF, no bot
+mitigation, no rate limiting, and a cert covering none of it. That is a
+silent downgrade, not an error anyone sees.
+
+Two rules, both enforced in `app/public_url.py` with tests in
+`tests/test_public_url.py`:
+
+- **Redirects within a request must be relative.** A relative `Location` is
+  resolved against the hostname the *browser* used, so it survives any
+  rewrite in front. The `keep_redirects_on_the_requested_host` hook in
+  `create_app()` does this globally — needed because Werkzeug's
+  canonical-slash 308 (every blueprint index registered at `/` under a
+  `url_prefix`) emits an absolute `Location` of its own accord.
+- **Anything outliving the request names `PUBLIC_BASE_URL`.** It cannot be
+  relative to anything, so use `join_public()`, not `_external=True`. The
+  password-reset email is the current case.
+
+Do **not** set Flask's `SERVER_NAME` to fix this. Flask then rejects every
+request whose Host does not match, and the Host arriving here is the
+rewritten one — it would take the portal down.
+
 ## Rules
 
 - **`/home/admin/waas-ss-portal/` (v1) is decommissioned, not prod.** Still don't

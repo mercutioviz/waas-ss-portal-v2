@@ -11,6 +11,7 @@ from flask_mail import Mail
 from flask_apscheduler import APScheduler
 from flask_socketio import SocketIO
 from werkzeug.middleware.proxy_fix import ProxyFix
+from app.public_url import relative_location
 from config import config
 from datetime import datetime, timezone as dt_timezone
 
@@ -258,6 +259,23 @@ def create_app(config_name='default'):
                 account = accounts[0]
                 session['current_account_id'] = account.id
         g.current_account = account
+
+    # Keep every self-referential redirect on the hostname the browser used.
+    #
+    # The WaaS edge rewrites Host, so an absolute Location built from it names
+    # `portal.waaslab.com` — which resolves straight to this origin, outside
+    # the edge. Following one drops the visitor out of WAF/bot-mitigation
+    # coverage for the rest of the session. Werkzeug's canonical-slash 308
+    # does exactly that for every blueprint index, so the fix belongs here
+    # rather than at any one route. See app/public_url.py.
+    @app.after_request
+    def keep_redirects_on_the_requested_host(response):
+        location = response.headers.get('Location')
+        if location:
+            relative = relative_location(location, request.host)
+            if relative is not None:
+                response.headers['Location'] = relative
+        return response
 
     # Context processor to expose the current account to all templates
     @app.context_processor

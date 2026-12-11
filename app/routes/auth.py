@@ -140,7 +140,15 @@ def forgot_password():
             from itsdangerous import URLSafeTimedSerializer
             s = URLSafeTimedSerializer(current_app.secret_key)
             token = s.dumps(user.id, salt='password-reset')
-            reset_url = url_for('auth.reset_password', token=token, _external=True)
+            # Not `_external=True`: with SERVER_NAME unset that derives the
+            # host from the incoming request, which the WaaS edge has
+            # rewritten to the origin-only name. The link outlives the
+            # request, so it has to name the public host explicitly.
+            from app.public_url import join_public
+            reset_path = url_for('auth.reset_password', token=token)
+            reset_url = join_public(
+                current_app.config.get('PUBLIC_BASE_URL'), reset_path
+            ) or url_for('auth.reset_password', token=token, _external=True)
             try:
                 from flask_mail import Message
                 from app import mail

@@ -50,6 +50,21 @@ class Config:
     # the WaaS bot rule that exempts this portal matches on the string.
     PROBE_USER_AGENT = os.environ.get('PROBE_USER_AGENT')
 
+    # The hostname the portal calls itself by in anything that outlives the
+    # request that produced it — today, the password-reset link in an email.
+    #
+    # It cannot be derived from the request: the WaaS edge rewrites Host, so
+    # this origin sees `portal.waaslab.com`, and that name resolves directly
+    # to this host rather than to the edge. A reset link built from it sends
+    # the recipient around WaaS protection and onto a certificate that does
+    # not cover the name. `v2.ssportal.waaslab.com` is the edge-fronted name
+    # the cert does cover.
+    #
+    # Redirects *within* a request need none of this — they are made relative
+    # instead, which is strictly safer. See app/public_url.py.
+    PUBLIC_BASE_URL = os.environ.get('PUBLIC_BASE_URL') or \
+        'https://v2.ssportal.waaslab.com'
+
     # Pagination
     ITEMS_PER_PAGE = 20
 
