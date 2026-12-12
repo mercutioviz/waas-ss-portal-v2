@@ -20,13 +20,18 @@ without asking a customer for another one.
 
 Reading order:
 
-- `scrub.py`  — what never reaches the database
-- `parse.py`  — bytes → envelope detection → object inventory
+- `scrub.py`        — what never reaches the database
+- `parse.py`        — bytes → envelope detection → object inventory
+- `capability.py`   — the curated table: appliance type → WaaS verdict
+- `sizing.py`       — how few WaaS applications this appliance can become
+- `tls.py`          — certificates, and whether the private key is in the file
+- `reachability.py` — can WaaS route to these origins at all
+- `report.py`       — the sections, the counts, and the one line to lead with
 
-Phase 1 deliberately stops at the inventory. It describes what is in the file
-and does not yet judge it, because judging it requires a capability table keyed
-on `type` strings that only a real export can supply. See
-`docs/MIGRATION_ASSESSMENT.md` §1.
+`capability.py` is the part that ages: every entry carries a provenance
+comment, and `lookup()` returns `None` rather than a default verdict for a type
+nobody has mapped, so a gap in the table reads as a gap in the analyser instead
+of a clean bill of health. See `docs/MIGRATION_ASSESSMENT.md` §2.
 
 Not to be confused with `migrations/` at the repo root, which is Alembic.
 """
@@ -38,6 +43,7 @@ from app.migration.parse import (
     parse_export,
     split_type_path,
 )
+from app.migration.reachability import build_reachability, classify_address
 from app.migration.report import build_report
 from app.migration.scrub import REDACTED, is_secret_key, scrub
 from app.migration.sizing import build_sizing
@@ -49,9 +55,11 @@ __all__ = [
     'ENVELOPE_UNKNOWN',
     'MigrationParseError',
     'REDACTED',
+    'build_reachability',
     'build_report',
     'build_sizing',
     'build_tls',
+    'classify_address',
     'is_secret_key',
     'lookup',
     'parse_export',

@@ -25,6 +25,7 @@ certificate upload. See the development plan for the full design.
 | 1 | Upload, parser, scrubber, object inventory report | **done** |
 | 0 | Format study against a real export (§1) | **done** — one export, 12.3.0.011 |
 | 2 | Capability table, sizing, TLS section, headline (§2–§4) | **done** |
+| 3 | Origin reachability (§5) | **done** |
 | 3 | Tier arithmetic, live hostname probe, shareable report | not started |
 
 Decisions taken with the user for phase 2: the capability table covers **all
@@ -337,7 +338,58 @@ or no certificate (candidate for a WaaS-managed certificate).
 
 ---
 
-## 5. Upload limits
+## 5. Origin reachability — the prerequisite nobody writes down
+
+`app/migration/reachability.py`. This was the first phase-3 item built, ahead of
+the live DNS probe it was meant to follow, because the real export made the
+finding available *offline*: the test unit's services listen on `172.30.1.8` and
+its backends are `172.30.3.7`. Both are RFC1918.
+
+A cloud WAF cannot reach a private origin. Nothing in the capability table says
+so — every security feature on that appliance maps across fine — and the sizing
+section happily reports an application count for an appliance that, as
+configured, cannot be fronted by WaaS at all. Until a public address, a tunnel
+or a NAT exists, the migration does not start. It is the sort of thing that is
+obvious in a room and invisible in a report, which is exactly what this feature
+is for.
+
+The classification is deliberately plain:
+
+| Kind | Meaning |
+|------|---------|
+| `PUBLIC` | `ipaddress.is_global` — routable from a cloud service |
+| `PRIVATE` | RFC1918, CGNAT, documentation and other reserved ranges |
+| `LOOPBACK` | loopback, link-local, unspecified |
+| `HOSTNAME` | not an address at all — a name, unresolved |
+| `UNKNOWN` | absent or unparseable |
+
+Two decisions worth keeping:
+
+- **`is_global`, not `not is_private`.** `is_private` calls CGNAT
+  (`100.64.0.0/10`) public and documentation ranges (`203.0.113.0/24`) private —
+  both backwards for this question. The predicate we want is "can a machine on
+  the internet route to this", and that is `is_global`.
+- **Hostnames are not resolved.** A backend named by hostname is reported as
+  such and left there. Resolving it would mean issuing a DNS query for a
+  customer's internal name from this host, during what is a pre-sales
+  conversation, for an answer the SA can get in one command. The live probe in
+  phase 3 is an opt-in action against hostnames the *customer* has published,
+  which is a different thing.
+
+The finding is **not counted among the capability blockers**. It is a
+prerequisite, not a parity gap, and mixing the two would make the blocker count
+mean two incompatible things. It gets its own card and, when it blocks, its own
+headline line above the capability counts.
+
+`POST /migration/<id>/rebuild` replays the whole assessment against the stored
+inventory. That is the payoff for keeping `inventory_data` and `result_data` in
+separate columns: reachability was added after a real export was already on
+file, and the existing assessment picked it up without the export being handed
+over again.
+
+---
+
+## 6. Upload limits
 
 A real export is tens of megabytes, which trips two separate ceilings. Both
 must be raised together, and they are easy to confuse because only one of them
@@ -377,7 +429,7 @@ figure to watch when tuning is the right-hand column.
 
 ---
 
-## 6. Out of scope, at every phase
+## 7. Out of scope, at every phase
 
 Creating WaaS applications, uploading certificates, or any write to a customer
 account. The native Appliance Config Import is the supported execution path.

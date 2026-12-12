@@ -27,6 +27,13 @@
         {% endif %}
     </div>
     <div>
+        <form method="POST" class="d-inline"
+              action="{{ url_for('migration.rebuild', assessment_id=assessment.id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-sm btn-outline-secondary"
+                    title="{{ _('Re-run against the current capability table, without re-uploading') }}">
+                <i class="bi bi-arrow-clockwise"></i> {{ _('Re-run') }}</button>
+        </form>
         <a href="{{ url_for('migration.inventory_json', assessment_id=assessment.id) }}"
            class="btn btn-sm btn-outline-secondary">
             <i class="bi bi-filetype-json"></i> {{ _('Inventory as JSON') }}</a>
@@ -115,6 +122,52 @@
         {% endif %}
     </div>
 </div>
+
+{% if result.reachability %}
+<div class="card mb-4 {% if result.reachability.blocking %}border-danger{% endif %}">
+    <div class="card-header">
+        <i class="bi bi-diagram-3 {% if result.reachability.blocking %}text-danger{% endif %}"></i>
+        {{ _('Origin reachability') }}
+        {% if result.reachability.blocking %}
+        <span class="badge bg-danger">{{ _('prerequisite') }}</span>
+        {% endif %}
+    </div>
+    <div class="card-body">
+        {% for note in result.reachability.notes %}
+        <div class="small"><i class="bi bi-dot"></i> {{ note }}</div>
+        {% endfor %}
+
+        {% if result.reachability.origins %}
+        <table class="table table-sm mt-3 mb-0">
+            <thead><tr>
+                <th>{{ _('Back-end server') }}</th><th>{{ _('Address') }}</th>
+                <th>{{ _('Port') }}</th><th>{{ _('Reachable from WaaS') }}</th>
+            </tr></thead>
+            <tbody>
+            {% for o in result.reachability.origins %}
+                <tr>
+                    <td class="small"><code>{{ o.name }}</code></td>
+                    <td class="small"><code>{{ o.address or '—' }}</code></td>
+                    <td class="small">{{ o.port or '—' }}</td>
+                    <td class="small">
+                        {% if o.kind == 'public' %}
+                        <span class="badge bg-success">{{ _('yes') }}</span>
+                        {% elif o.kind in ('private', 'loopback') %}
+                        <span class="badge bg-danger">{{ _('no — private address') }}</span>
+                        {% elif o.kind == 'hostname' %}
+                        <span class="badge bg-secondary">{{ _('name, not checked') }}</span>
+                        {% else %}
+                        <span class="badge bg-secondary">{{ _('unknown') }}</span>
+                        {% endif %}
+                    </td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        {% endif %}
+    </div>
+</div>
+{% endif %}
 
 <div class="card mb-4">
     <div class="card-header"><i class="bi bi-shield-check"></i> {{ _('Certificates') }}</div>

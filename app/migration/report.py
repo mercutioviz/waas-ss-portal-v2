@@ -26,6 +26,7 @@ from app.migration.capability import (CARRIED, LEARNED, NO_EQUIVALENT,
                                       NOT_APPLICABLE, RESHAPED,
                                       UNVERIFIED, VERDICT_LABELS, lookup,
                                       unmapped_types)
+from app.migration.reachability import build_reachability
 from app.migration.sizing import build_sizing
 from app.migration.tls import build_tls
 
@@ -106,8 +107,13 @@ def build_findings(inventory):
     return buckets, quiet
 
 
-def _headline(buckets, sizing, tls_result):
-    """The three counts, plus the one sentence worth leading with."""
+def _headline(buckets, sizing, tls_result, reach):
+    """The three counts, plus the one sentence worth leading with.
+
+    The lead is chosen by consequence, not by section order: a capability gap
+    outranks an unreachable origin, which outranks a missing private key,
+    because that is the order in which they kill a migration.
+    """
     blockers = buckets[BUCKET_BLOCKER]
     lead = None
 
@@ -116,6 +122,9 @@ def _headline(buckets, sizing, tls_result):
         lead = (f"{top['label']} is configured on {top['count']} "
                 f"object{'s' if top['count'] != 1 else ''} and has no WaaS "
                 f"equivalent.")
+    elif reach['unreachable']:
+        lead = (f"{len(reach['unreachable'])} back-end server(s) are on "
+                f"private addresses that WaaS cannot reach.")
     elif tls_result['no_private_key']:
         lead = (f"{len(tls_result['no_private_key'])} certificate(s) have no "
                 f"private key in this export.")
@@ -133,6 +142,7 @@ def _headline(buckets, sizing, tls_result):
         'apps_ceiling': sizing['ceiling'],
         'certificates': tls_result['count'],
         'certificates_without_key': len(tls_result['no_private_key']),
+        'origins_unreachable': len(reach['unreachable']),
         'lead': lead,
     }
 
@@ -177,10 +187,12 @@ def build_report(inventory, now=None):
     """The whole assessment, as a plain dict the template renders."""
     sizing = build_sizing(inventory)
     tls_result = build_tls(inventory, sizing, now=now)
+    reach = build_reachability(inventory, sizing)
     buckets, quiet = build_findings(inventory)
 
     return {
-        'headline': _headline(buckets, sizing, tls_result),
+        'headline': _headline(buckets, sizing, tls_result, reach),
+        'reachability': reach,
         'sections': [
             {'key': key, 'title': BUCKET_TITLES[key],
              'blurb': BUCKET_BLURBS[key], 'findings': buckets[key]}

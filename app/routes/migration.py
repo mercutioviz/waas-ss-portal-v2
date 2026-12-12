@@ -193,6 +193,38 @@ def report(assessment_id):
                            types=inventory.get('types', []))
 
 
+@bp.route('/<int:assessment_id>/rebuild', methods=['POST'])
+@login_required
+@limiter.limit('10 per minute')
+def rebuild(assessment_id):
+    """Re-run the assessment against the stored inventory.
+
+    The whole reason `inventory_data` is kept separately from `result_data`:
+    the report is a pure function of the inventory, so improving the
+    capability table can be replayed against every export already on file
+    without asking a customer for another one. The capability table changes
+    often, and will keep doing so.
+    """
+    assessment = _get_assessment_for_user(assessment_id)
+    inventory = assessment.inventory
+    if not inventory:
+        flash(_('This assessment has no inventory to re-run.'), 'warning')
+        return redirect(url_for('migration.index'))
+
+    try:
+        assessment.result = build_report(inventory)
+        db.session.commit()
+        flash(_('Assessment re-run against the current capability table.'),
+              'success')
+    except Exception:
+        logger.exception('Failed to rebuild migration report')
+        db.session.rollback()
+        flash(_('The assessment could not be rebuilt. The inventory is '
+                'unchanged.'), 'danger')
+
+    return redirect(url_for('migration.report', assessment_id=assessment.id))
+
+
 @bp.route('/<int:assessment_id>/inventory.json')
 @login_required
 def inventory_json(assessment_id):

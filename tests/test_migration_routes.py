@@ -369,6 +369,42 @@ class TestAssessmentRendering:
         a = MigrationAssessment.query.one()
         assert a.result['tls']['no_private_key'] == ['wildcard']
 
+    def test_rerun_replays_against_the_stored_inventory(self, logged_in_client, db):
+        """Why inventory_data and result_data are separate columns: an
+        improved capability table reaches exports already on file."""
+        a = self._upload(logged_in_client)
+        a.result = {'headline': {'blockers': 999}, 'sections': []}
+        db.session.commit()
+
+        resp = logged_in_client.post(f'/migration/{a.id}/rebuild',
+                                     follow_redirects=True)
+        assert resp.status_code == 200
+        refreshed = db.session.get(MigrationAssessment, a.id)
+        assert refreshed.result['headline']['blockers'] != 999
+        assert refreshed.inventory is not None
+
+    def test_rerun_requires_post_and_ownership(self, logged_in_client, db,
+                                               other_user):
+        a = self._upload(logged_in_client)
+        assert logged_in_client.get(f'/migration/{a.id}/rebuild').status_code == 405
+        theirs = make_assessment(db, other_user)
+        assert logged_in_client.post(
+            f'/migration/{theirs.id}/rebuild').status_code == 404
+
+    def test_private_origins_surface_in_the_rendered_report(self, logged_in_client):
+        export = json.loads(json.dumps(self.EXPORT_WITH_BLOCKER))
+        export['config'].append({
+            'type': 'servers', 'operation': 'CREATE', 'payload': {
+                'name': 'origin-1', 'ip-address': '172.30.3.7', 'port': '443'}})
+        logged_in_client.post('/migration/upload',
+                              data=upload_bytes(json.dumps(export).encode()),
+                              content_type='multipart/form-data')
+        a = MigrationAssessment.query.one()
+        assert a.result['reachability']['blocking'] is True
+        resp = logged_in_client.get(f'/migration/{a.id}/report')
+        assert b'Origin reachability' in resp.data
+        assert b'172.30.3.7' in resp.data
+
     def test_report_is_rebuilt_when_absent(self, logged_in_client, db):
         """The assessment is a pure function of the inventory, so an improved
         capability table reaches assessments already on file."""
