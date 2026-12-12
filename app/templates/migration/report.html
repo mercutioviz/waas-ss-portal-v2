@@ -34,6 +34,9 @@
                     title="{{ _('Re-run against the current capability table, without re-uploading') }}">
                 <i class="bi bi-arrow-clockwise"></i> {{ _('Re-run') }}</button>
         </form>
+        <a href="{{ url_for('migration.shareable', assessment_id=assessment.id) }}"
+           class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-file-earmark-text"></i> {{ _('Customer summary') }}</a>
         <a href="{{ url_for('migration.inventory_json', assessment_id=assessment.id) }}"
            class="btn btn-sm btn-outline-secondary">
             <i class="bi bi-filetype-json"></i> {{ _('Inventory as JSON') }}</a>
@@ -122,6 +125,150 @@
         {% endif %}
     </div>
 </div>
+
+<div class="card mb-4">
+    <div class="card-header">
+        <i class="bi bi-broadcast"></i> {{ _('Live check') }}
+        {% if liveness %}
+        <span class="text-muted small">
+            {{ _('ran') }} {{ assessment.liveness_at | datetime_format }}</span>
+        {% else %}
+        <span class="badge bg-secondary">{{ _('not run') }}</span>
+        {% endif %}
+    </div>
+    <div class="card-body">
+        {% if not liveness %}
+        <p class="small text-muted mb-2">
+            {{ _('Everything above is derived from the uploaded file and reached
+            nobody. This check is the exception: it sends DNS queries and TLS
+            handshakes to the hostnames this appliance serves, from this host,
+            to find out what is actually in front of them today. No HTTP
+            request is made. Run it only when you are entitled to.') }}
+        </p>
+        {% endif %}
+
+        <form method="POST" class="d-inline"
+              action="{{ url_for('migration.probe', assessment_id=assessment.id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-sm btn-outline-primary">
+                <i class="bi bi-broadcast"></i>
+                {{ _('Re-run live check') if liveness else _('Run live check') }}</button>
+        </form>
+
+        {% if liveness %}
+        {% for note in liveness.notes %}
+        <div class="small mt-2"><i class="bi bi-dot"></i> {{ note }}</div>
+        {% endfor %}
+
+        {% if liveness.checked %}
+        <div class="table-responsive mt-3">
+        <table class="table table-sm mb-0 align-middle">
+            <thead><tr>
+                <th>{{ _('Hostname') }}</th>
+                <th>{{ _('Resolves to') }}</th>
+                <th>{{ _('Status') }}</th>
+                <th>{{ _('Certificate served by') }}</th>
+            </tr></thead>
+            <tbody>
+            {% for e in liveness.checked %}
+                <tr>
+                    <td class="small"><code>{{ e.hostname }}</code></td>
+                    <td class="small">
+                        {% for a in e.addresses[:3] %}<code>{{ a }}</code>{% if not loop.last %}<br>{% endif %}
+                        {% else %}<span class="text-muted">—</span>{% endfor %}
+                    </td>
+                    <td class="small">
+                        {% if e.status == 'live' %}
+                        <span class="badge bg-success">{{ _('live') }}</span>
+                        {% elif e.status == 'no_dns' %}
+                        <span class="badge bg-warning text-dark">{{ _('no DNS') }}</span>
+                        {% elif e.status == 'private' %}
+                        <span class="badge bg-warning text-dark">{{ _('private only') }}</span>
+                        {% else %}
+                        <span class="badge bg-danger">{{ _('TLS failed') }}</span>
+                        {% endif %}
+                        {% if e.tls and e.tls.error %}
+                        <div class="text-muted">{{ e.tls.error }}</div>
+                        {% endif %}
+                    </td>
+                    <td class="small">
+                        {% if e.issuer_cn %}{{ e.issuer_cn }}
+                            {% if e.issuer_matches_export is false %}
+                            <span class="badge bg-info text-dark">{{ _('not in export') }}</span>
+                            {% endif %}
+                        {% else %}<span class="text-muted">—</span>{% endif %}
+                    </td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        </div>
+        {% endif %}
+        {% endif %}
+    </div>
+</div>
+
+{% if result.licensing and result.licensing.applications %}
+<div class="card mb-4">
+    <div class="card-header">
+        <i class="bi bi-receipt"></i> {{ _('License tier fit') }}
+        {% if result.licensing.required_tier %}
+        <span class="badge bg-primary">{{ _('needs') }}
+            {{ result.licensing.applications[0].fits[result.licensing.required_tier].label }}</span>
+        {% else %}
+        <span class="badge bg-warning text-dark">{{ _('no single tier fits') }}</span>
+        {% endif %}
+    </div>
+    <div class="card-body">
+        {% for note in result.licensing.notes %}
+        <div class="small"><i class="bi bi-dot"></i> {{ note }}</div>
+        {% endfor %}
+
+        <div class="table-responsive mt-3">
+        <table class="table table-sm mb-0 align-middle">
+            <thead><tr>
+                <th>{{ _('Prospective application') }}</th>
+                <th class="text-end">{{ _('Hostnames') }}</th>
+                <th class="text-end">{{ _('Origins') }}</th>
+                <th class="text-end">{{ _('Routing rules') }}</th>
+                {% for tier in ['legacy', 'advanced', 'premium'] %}
+                <th>{{ result.licensing.applications[0].fits[tier].label }}</th>
+                {% endfor %}
+            </tr></thead>
+            <tbody>
+            {% for a in result.licensing.applications %}
+                <tr>
+                    <td class="small"><code>{{ a.label }}</code>
+                        {% if a.services | length > 1 %}
+                        <div class="text-muted small">{{ a.services | join(', ') }}</div>
+                        {% endif %}
+                    </td>
+                    <td class="small text-end">{{ a.domains }}</td>
+                    <td class="small text-end">{{ a.origin_servers }}</td>
+                    <td class="small text-end">{{ a.rules_needed }}</td>
+                    {% for tier in ['legacy', 'advanced', 'premium'] %}
+                    <td class="small">
+                        {% set f = a.fits[tier] %}
+                        {% if f.fits %}
+                        <span class="badge bg-success">{{ _('fits') }}</span>
+                        {% elif f.fits is none %}
+                        <span class="badge bg-secondary">{{ _('not evaluated') }}</span>
+                        {% else %}
+                        <span class="badge bg-danger">{{ _('no') }}</span>
+                        <div class="text-muted">
+                            {% for b in f.breaches %}{{ b.text }}{% if not loop.last %}; {% endif %}{% endfor %}
+                        </div>
+                        {% endif %}
+                    </td>
+                    {% endfor %}
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        </div>
+    </div>
+</div>
+{% endif %}
 
 {% if result.reachability %}
 <div class="card mb-4 {% if result.reachability.blocking %}border-danger{% endif %}">

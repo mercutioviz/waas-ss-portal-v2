@@ -158,8 +158,24 @@ Note the registration order for the two traffic blueprints: `traffic` owns `/tra
 and `traffic_compare` owns the more specific `/traffic/compare`.
 
 `migration` is the only blueprint that is not account-scoped: a migration assessment
-is run before the customer has a WaaS account, so it builds no `WaasClient` and makes
-no network calls at all.
+is run before the customer has a WaaS account, so it builds no `WaasClient` and never
+calls the WaaS API.
+
+It also makes **no network calls at all on upload** — parsing, sizing, the capability
+table, certificates, licensing and origin reachability are arithmetic over the
+uploaded file. That property is load-bearing (it is what makes the tool safe to point
+at a customer's config before any engagement exists) and is pinned by
+`test_uploading_never_probes`, which stubs `socket` to raise and still expects a full
+report.
+
+The one exception is `POST /migration/<id>/probe` — an explicit button that runs DNS
+and a TLS handshake against the hostnames the appliance serves, to find out what is
+actually in front of them today. It makes no HTTP request, is rate-limited to 3/min,
+is bounded by `liveness.MAX_HOSTNAMES`, and writes an audit entry naming the hosts
+contacted. Its result lives in `liveness_data`, **not** `result_data`, because
+`rebuild` regenerates the latter from the inventory and a probe is not derivable from
+a file — merging them would mean every re-run either dropped the probe or silently
+re-contacted a customer's hosts.
 
 ### Running `flask db`
 

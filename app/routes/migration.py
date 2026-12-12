@@ -26,6 +26,7 @@ Phase 1 reports the object inventory and stops short of judging it — see
 `docs/MIGRATION_ASSESSMENT.md` §1 for why the capability table cannot be
 written until a real export has been inventoried.
 """
+import datetime
 import hashlib
 import logging
 
@@ -38,7 +39,10 @@ from werkzeug.utils import secure_filename
 from app import db, limiter
 from app.forms import ApplianceConfigUploadForm
 from app.migration import MigrationParseError, build_report, parse_export
+from app.migration.liveness import build_liveness
+from app.migration.shareable import build_shareable
 from app.models import AuditLog, MigrationAssessment
+from app.probe_identity import probe_user_agent
 
 bp = Blueprint('migration', __name__, url_prefix='/migration')
 
@@ -187,10 +191,106 @@ def report(assessment_id):
                            assessment=assessment,
                            inventory=inventory,
                            result=result,
+                           liveness=assessment.liveness,
                            headline=(result or {}).get('headline', {}),
                            envelope=inventory.get('envelope', {}),
                            secrets=inventory.get('secrets', {}),
                            types=inventory.get('types', []))
+
+
+@bp.route('/<int:assessment_id>/share')
+@login_required
+def shareable(assessment_id):
+    """The assessment as a customer may see it.
+
+    A projection of the same result the internal report renders, with the
+    appliance's own topology removed — see `app/migration/shareable.py` for
+    what goes and what stays. Not a second analysis: a second analysis would
+    drift, and the first time the two disagreed nobody would know which was
+    right.
+
+    `?hostnames=0` drops the hostname list too. Hostnames are public by
+    definition and a sizing conversation without them is hard to read, so
+    they are included by default — but whether a customer's full name list
+    belongs in a forwardable document is their call, not this code's.
+    """
+    assessment = _get_assessment_for_user(assessment_id)
+    result = assessment.result
+    if not result:
+        flash(_('Build the assessment before sharing it.'), 'warning')
+        return redirect(url_for('migration.report', assessment_id=assessment.id))
+
+    include_hostnames = request.args.get('hostnames', '1') != '0'
+    return render_template(
+        'migration/shareable.html',
+        assessment=assessment,
+        share=build_shareable(result, include_hostnames=include_hostnames),
+        include_hostnames=include_hostnames)
+
+
+@bp.route('/<int:assessment_id>/probe', methods=['POST'])
+@login_required
+@limiter.limit('3 per minute')
+def probe(assessment_id):
+    """Opt-in live DNS/TLS check of the hostnames this appliance serves.
+
+    **The only route in this blueprint that touches the network**, and the
+    only one that touches a third party's infrastructure. Everything else is
+    arithmetic over an uploaded file, which is why it can be run on a
+    customer's config without asking anyone. This cannot: it sends DNS
+    queries and TLS handshakes to hosts the portal's operator does not own,
+    from this host's address, on behalf of a conversation that may not have
+    started yet. So it is a deliberate button rather than part of the upload,
+    it is rate-limited harder than anything else here, and the result records
+    when it ran.
+
+    It stays in-request rather than becoming a background task because the
+    work is bounded by construction — `MAX_HOSTNAMES` names, each with a 3s
+    DNS and 5s TLS ceiling — and because a task queue for something the user
+    is watching would be machinery without a payoff. The ceiling matters on
+    this deployment: gunicorn runs a single gevent worker, so the bound is
+    what keeps one probe from being everyone's outage.
+    """
+    assessment = _get_assessment_for_user(assessment_id)
+    result = assessment.result
+    if not result:
+        flash(_('Build the assessment before probing its hostnames.'), 'warning')
+        return redirect(url_for('migration.report', assessment_id=assessment.id))
+
+    # Resolved here, in the request, where the app context is real — never
+    # inside the probe. See `app/probe_identity.py`.
+    user_agent = probe_user_agent()
+
+    try:
+        liveness = build_liveness(result.get('sizing') or {},
+                                  result.get('tls') or {},
+                                  user_agent=user_agent)
+    except Exception:
+        logger.exception('Live hostname check failed')
+        flash(_('The live check could not be completed. The rest of the '
+                'assessment is unaffected.'), 'danger')
+        return redirect(url_for('migration.report', assessment_id=assessment.id))
+
+    assessment.liveness = liveness
+    assessment.liveness_at = datetime.datetime.utcnow()
+    # Logged because this one reached outside the portal. Which hostnames
+    # were contacted, and on whose behalf, is exactly what someone would need
+    # to answer later if a customer asks why their DNS saw us.
+    AuditLog.log(
+        user_id=current_user.id,
+        action='migration_probe',
+        resource_type='migration_assessment',
+        resource_id=assessment.id,
+        details=(f'Live DNS/TLS check of {len(liveness["checked"])} hostname(s) '
+                 f'for migration assessment {assessment.id}: '
+                 f'{", ".join(h["hostname"] for h in liveness["checked"][:10])}'
+                 f'{"…" if len(liveness["checked"]) > 10 else ""}'),
+        ip_address=request.remote_addr,
+    )
+    db.session.commit()
+
+    flash(_('Checked %(n)d hostname(s).', n=len(liveness['checked'])), 'success')
+    return redirect(url_for('migration.report', assessment_id=assessment.id))
 
 
 @bp.route('/<int:assessment_id>/rebuild', methods=['POST'])

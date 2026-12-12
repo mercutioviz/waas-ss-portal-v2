@@ -1713,6 +1713,14 @@ class MigrationAssessment(db.Model):
     # --- results ---
     inventory_data = db.Column(db.Text, nullable=True)  # JSON: scrubbed object inventory
     result_data = db.Column(db.Text, nullable=True)     # JSON: rendered report (phase 2)
+    #: JSON: result of the opt-in live DNS/TLS check (phase 3). Kept out of
+    #: `result_data` on purpose — that column is regenerated from the
+    #: inventory by `rebuild`, and a probe result is *not* derivable from the
+    #: inventory. Merging them would mean every re-run either silently
+    #: discarded the probe or silently re-issued network calls to a
+    #: customer's hosts.
+    liveness_data = db.Column(db.Text, nullable=True)
+    liveness_at = db.Column(db.DateTime, nullable=True)
 
     user = db.relationship('User', backref=db.backref('migration_assessments', lazy='dynamic'))
 
@@ -1740,6 +1748,17 @@ class MigrationAssessment(db.Model):
     @result.setter
     def result(self, value):
         self.result_data = json.dumps(value, default=str) if value is not None else None
+
+    @property
+    def liveness(self):
+        """Deserialize liveness_data JSON blob (None if never probed)."""
+        if not self.liveness_data:
+            return None
+        return json.loads(self.liveness_data)
+
+    @liveness.setter
+    def liveness(self, value):
+        self.liveness_data = json.dumps(value, default=str) if value is not None else None
 
     @property
     def display_label(self):

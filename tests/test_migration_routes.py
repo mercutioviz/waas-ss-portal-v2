@@ -10,7 +10,7 @@ import json
 
 import pytest
 
-from app.models import MigrationAssessment, User
+from app.models import AuditLog, MigrationAssessment, User
 
 
 @pytest.fixture
@@ -434,3 +434,112 @@ class TestNavigation:
         resp = logged_in_client.get('/migration/')
         assert b'/migration/' in resp.data
         assert b'Migration Assessment' in resp.data
+
+
+class TestLiveProbe:
+    """The only route here that touches the network."""
+
+    def _assessment(self, client):
+        client.post('/migration/upload',
+                    data=upload_bytes(json.dumps(
+                        TestAssessmentRendering.EXPORT_WITH_BLOCKER).encode()),
+                    content_type='multipart/form-data')
+        return MigrationAssessment.query.one()
+
+    def test_uploading_never_probes(self, logged_in_client, monkeypatch):
+        """The property the whole feature rests on: an assessment can be run
+        on a customer's config without contacting anybody. If this ever fails,
+        the feature has become a scanner."""
+        import socket
+
+        def forbidden(*a, **k):
+            raise AssertionError('upload made a network call')
+
+        monkeypatch.setattr(socket, 'getaddrinfo', forbidden)
+        monkeypatch.setattr(socket, 'create_connection', forbidden)
+        a = self._assessment(logged_in_client)
+        assert a.result is not None
+        assert a.liveness is None
+        assert a.liveness_at is None
+
+    def test_probe_requires_post(self, logged_in_client):
+        a = self._assessment(logged_in_client)
+        assert logged_in_client.get(f'/migration/{a.id}/probe').status_code == 405
+
+    def test_probe_respects_ownership(self, logged_in_client, db, other_user):
+        theirs = make_assessment(db, other_user)
+        assert logged_in_client.post(
+            f'/migration/{theirs.id}/probe').status_code == 404
+
+    def test_probe_stores_a_result_and_audits_it(self, logged_in_client, db,
+                                                 monkeypatch):
+        from app.routes import migration as route_module
+
+        captured = {}
+
+        def fake_build(sizing, tls_result, user_agent=None, **kw):
+            captured['user_agent'] = user_agent
+            return {'checked': [{'hostname': 'app.example.com',
+                                 'status': 'live', 'addresses': ['93.184.216.34'],
+                                 'issuer_cn': 'Public CA'}],
+                    'notes': ['ok'], 'skipped': [], 'truncated': False,
+                    'live': ['app.example.com'], 'dead': [],
+                    'private_only': [], 'tls_failed': [],
+                    'foreign_issuers': [], 'total_names': 1,
+                    'user_agent': user_agent or '', 'ran_at': ''}
+
+        monkeypatch.setattr(route_module, 'build_liveness', fake_build)
+        a = self._assessment(logged_in_client)
+        resp = logged_in_client.post(f'/migration/{a.id}/probe',
+                                     follow_redirects=True)
+        assert resp.status_code == 200
+
+        refreshed = db.session.get(MigrationAssessment, a.id)
+        assert refreshed.liveness['live'] == ['app.example.com']
+        assert refreshed.liveness_at is not None
+        # Resolved in the request, where the app context is real.
+        assert captured['user_agent'] == 'WaaS Support Portal Agent'
+
+        # The audit entry names the hosts contacted: if a customer ever asks
+        # why their DNS saw this portal, that answer has to exist.
+        logged = AuditLog.query.filter_by(action='migration_probe').one()
+        assert 'app.example.com' in (logged.details or '')
+        assert logged.resource_id == a.id
+        assert logged.resource_type == 'migration_assessment'
+
+    def test_a_failed_probe_leaves_the_assessment_intact(self, logged_in_client,
+                                                         db, monkeypatch):
+        from app.routes import migration as route_module
+
+        def boom(*a, **k):
+            raise OSError('resolver exploded')
+
+        monkeypatch.setattr(route_module, 'build_liveness', boom)
+        a = self._assessment(logged_in_client)
+        resp = logged_in_client.post(f'/migration/{a.id}/probe',
+                                     follow_redirects=True)
+        assert resp.status_code == 200
+        refreshed = db.session.get(MigrationAssessment, a.id)
+        assert refreshed.liveness is None
+        assert refreshed.result is not None
+
+    def test_rebuild_does_not_discard_a_probe_result(self, logged_in_client, db,
+                                                     monkeypatch):
+        """Why liveness lives in its own column: a probe is not derivable
+        from the inventory, so a re-run must neither drop it nor silently
+        reissue network calls."""
+        from app.routes import migration as route_module
+        monkeypatch.setattr(route_module, 'build_liveness',
+                            lambda *a, **k: {'checked': [], 'notes': [],
+                                             'skipped': [], 'truncated': False,
+                                             'live': [], 'dead': [],
+                                             'private_only': [], 'tls_failed': [],
+                                             'foreign_issuers': [],
+                                             'total_names': 0, 'user_agent': '',
+                                             'ran_at': 'marker'})
+        a = self._assessment(logged_in_client)
+        logged_in_client.post(f'/migration/{a.id}/probe')
+
+        logged_in_client.post(f'/migration/{a.id}/rebuild')
+        refreshed = db.session.get(MigrationAssessment, a.id)
+        assert refreshed.liveness['ran_at'] == 'marker'

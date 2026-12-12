@@ -25,8 +25,7 @@ certificate upload. See the development plan for the full design.
 | 1 | Upload, parser, scrubber, object inventory report | **done** |
 | 0 | Format study against a real export (§1) | **done** — one export, 12.3.0.011 |
 | 2 | Capability table, sizing, TLS section, headline (§2–§4) | **done** |
-| 3 | Origin reachability (§5) | **done** |
-| 3 | Tier arithmetic, live hostname probe, shareable report | not started |
+| 3 | Origin reachability (§5), tier fit (§6), live check (§7), customer view (§8) | **done** |
 
 Decisions taken with the user for phase 2: the capability table covers **all
 107 types** with per-entry provenance rather than a subset; sizing reports a
@@ -465,7 +464,7 @@ over again.
 
 ---
 
-## 6. Upload limits
+## 5a. Upload limits
 
 A real export is tens of megabytes, which trips two separate ceilings. Both
 must be raised together, and they are easy to confuse because only one of them
@@ -505,7 +504,98 @@ figure to watch when tuning is the right-hand column.
 
 ---
 
-## 7. Out of scope, at every phase
+## 6. License tier fit
+
+`app/migration/licensing.py`. A migration is quoted before the account exists,
+so the useful question is not "does this fit the tier we have" but "which tier
+do we have to buy" — and that is pure arithmetic over the appliance's own shape
+against the published per-tier limits. No account, no network call.
+
+The limits and the arithmetic are `app/consolidation/license.py`, reused rather
+than restated: that module is already the one place those numbers live, it is
+pure, and a second copy would drift. Only the input differs — a `Demand` built
+from appliance objects instead of from `AppFacts`.
+
+**The finding it exists for, on the first real export:** one service carries 11
+hostnames. Advanced caps domains per application at **10**; Legacy and Premium
+allow 30. So Advanced does not fit this appliance and the two tiers either side
+of it do. Barracuda's tiers are not nested — Advanced also allows 3 origin
+servers where Legacy allows 10 — so an upgrade can *reduce* what an application
+is permitted to hold. Nobody finds that by reading the appliance config, and
+finding it after the tier is in a quote is expensive.
+
+SIEM log export targets are counted as **zero demand**. The appliance records
+its syslog servers, but whether they survive a migration is a decision rather
+than a fact in the file, and counting them would manufacture breaches out of an
+assumption.
+
+---
+
+## 7. The live check — the one thing here that is not free
+
+`app/migration/liveness.py`, reached only through `POST /migration/<id>/probe`.
+
+Everything else in this feature is arithmetic over an uploaded file and
+contacts nobody, which is precisely what makes it safe to run on a customer's
+config before any engagement exists. This is the exception, so it is a button
+rather than part of the upload, rate-limited to 3/min, bounded by
+`MAX_HOSTNAMES`, and audited with the hosts it contacted.
+
+It answers what a config cannot: whether each hostname resolves, whether it
+resolves anywhere public, and **who terminates TLS**. That last one is the
+reason it exists. When the certificate a client is served does not match any
+issuer in the export, the appliance is not the public entry point — something
+sits in front of it, the cutover happens there instead, and the appliance's
+certificate inventory may be irrelevant. On the first real export this is a
+live question: two certificates are issued by `YR1`, which is not a public CA,
+while an Azure address sits in `allowed-domains`.
+
+Deliberately not done: **no HTTP request** — DNS and a handshake answer all
+three questions without sending a path, a cookie or a body, and an unsolicited
+GET against a customer's production site during a pre-sales conversation is a
+different kind of act. One port, 443. No retries; a timeout is reported as a
+timeout rather than doubling the traffic to make the report prettier.
+
+Wildcards and address literals are skipped rather than reported as "does not
+resolve" — true, and useless, and it would bury the names that really are dead.
+Dead names matter: they are the cheapest thing to drop from a migration, and
+the only free way to make an application fit a domain limit.
+
+The result lives in `liveness_data`, **not** `result_data`. `rebuild`
+regenerates `result_data` from the inventory, and a probe is not derivable from
+a file — merging them would mean every re-run either silently discarded the
+probe or silently re-contacted a customer's hosts.
+
+---
+
+## 8. The customer-facing view
+
+`app/migration/shareable.py`, at `GET /migration/<id>/share`.
+
+A **projection, not a second report**: it takes the finished result and removes,
+rather than recomputing. A parallel report would drift, and the first time the
+two disagreed nobody would know which was right.
+
+Out: back-end addresses, service names, certificate names and issuers, the
+object inventory. In: every finding, every count, the sizing range, the tier
+answer — and the analyser's own limitations, which stay because trimming the
+caveats out of the copy that gets forwarded is the one edit here that would be
+dishonest rather than tidy.
+
+Hostnames stay by default, since they are public by definition and a sizing
+conversation without them is unreadable; `?hostnames=0` drops them. That was
+the one judgement call, and it came with a trap: `allowed-domains` holds IP
+addresses as well as names, so the first version carried `172.30.1.9` into the
+customer copy through the one field assumed safe.
+
+That trap is why `internal_values()` exists. It enumerates every internal
+string the full report holds, and a test asserts none survive the projection —
+in both directions, so a new section carrying back-end addresses fails the test
+instead of slipping through because nobody remembered to look.
+
+---
+
+## 9. Out of scope, at every phase
 
 Creating WaaS applications, uploading certificates, or any write to a customer
 account. The native Appliance Config Import is the supported execution path.

@@ -26,6 +26,7 @@ from app.migration.capability import (CARRIED, LEARNED, NO_EQUIVALENT,
                                       NOT_APPLICABLE, RESHAPED,
                                       UNVERIFIED, VERDICT_LABELS, lookup,
                                       unmapped_types)
+from app.migration.licensing import build_licensing
 from app.migration.reachability import build_reachability
 from app.migration.sizing import build_sizing
 from app.migration.tls import build_tls
@@ -107,12 +108,14 @@ def build_findings(inventory):
     return buckets, quiet
 
 
-def _headline(buckets, sizing, tls_result, reach):
+def _headline(buckets, sizing, tls_result, reach, lic):
     """The three counts, plus the one sentence worth leading with.
 
     The lead is chosen by consequence, not by section order: a capability gap
     outranks an unreachable origin, which outranks a missing private key,
-    because that is the order in which they kill a migration.
+    which outranks a tier that will not hold the appliance — that is the order
+    in which they kill a migration, and the last one kills it commercially
+    rather than technically.
     """
     blockers = buckets[BUCKET_BLOCKER]
     lead = None
@@ -128,6 +131,9 @@ def _headline(buckets, sizing, tls_result, reach):
     elif tls_result['no_private_key']:
         lead = (f"{len(tls_result['no_private_key'])} certificate(s) have no "
                 f"private key in this export.")
+    elif lic['applications'] and not lic['usable_tiers']:
+        lead = ('No single license tier holds every application as this '
+                'appliance is configured.')
     elif buckets[BUCKET_DECISION]:
         lead = ('No blockers found. The work is in how WaaS structures things '
                 'differently.')
@@ -143,6 +149,7 @@ def _headline(buckets, sizing, tls_result, reach):
         'certificates': tls_result['count'],
         'certificates_without_key': len(tls_result['no_private_key']),
         'origins_unreachable': len(reach['unreachable']),
+        'required_tier': lic['required_tier'],
         'lead': lead,
     }
 
@@ -188,11 +195,13 @@ def build_report(inventory, now=None):
     sizing = build_sizing(inventory)
     tls_result = build_tls(inventory, sizing, now=now)
     reach = build_reachability(inventory, sizing)
+    lic = build_licensing(inventory, sizing)
     buckets, quiet = build_findings(inventory)
 
     return {
-        'headline': _headline(buckets, sizing, tls_result, reach),
+        'headline': _headline(buckets, sizing, tls_result, reach, lic),
         'reachability': reach,
+        'licensing': lic,
         'sections': [
             {'key': key, 'title': BUCKET_TITLES[key],
              'blurb': BUCKET_BLURBS[key], 'findings': buckets[key]}

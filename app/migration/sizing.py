@@ -155,6 +155,21 @@ def build_sizing(inventory):
 
     floor = len(groups)
 
+    # The merge groups themselves, not just the ones that merge. Each is one
+    # prospective WaaS application, which is the unit licensing limits apply
+    # to — `merges` only lists groups with more than one member and so cannot
+    # answer "does this application fit a tier".
+    group_list = []
+    for key, members in sorted(groups.items()):
+        names = sorted(m['name'] for m in members)
+        group_list.append({
+            'key': key,
+            'services': names,
+            # The group's own name: the single service's, or the shared VIP.
+            'label': names[0] if len(names) == 1 else key,
+            'hostnames': sorted({h for m in members for h in m['hostnames']}),
+        })
+
     entry_keys = (inventory.get('envelope') or {}).get('entry_keys') or []
     has_parent_key = any(
         any(hint in str(k).lower() for hint in _PARENT_KEY_HINTS)
@@ -169,6 +184,7 @@ def build_sizing(inventory):
         'hostname_count': len(hostnames),
         'wildcards': wildcards,
         'merges': merges,
+        'groups': group_list,
         'apps_saved': ceiling - floor,
         # True when hostnames could only be attributed to services by file
         # order. The report turns this into a visible caveat rather than
