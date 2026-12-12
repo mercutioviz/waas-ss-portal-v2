@@ -118,6 +118,7 @@ def build_reachability(inventory, sizing):
         'public': public,
         'vips': vips,
         'private_vips': private_vips,
+        'distinct_unreachable': sorted({o['address'] for o in unreachable}),
         'blocking': bool(unreachable),
         'notes': _notes(origins, unreachable, named, public, private_vips),
     }
@@ -131,11 +132,15 @@ def _notes(origins, unreachable, named, public, private_vips):
         return notes
 
     if unreachable:
-        addresses = ', '.join(sorted({o['address'] for o in unreachable})[:4])
+        # Distinct addresses, not server objects. Several services routinely
+        # point at one machine — here the work is "make N addresses
+        # reachable", and counting objects inflates it.
+        distinct = sorted({o['address'] for o in unreachable})
+        addresses = ', '.join(distinct[:4])
         notes.append(
             f'{len(unreachable)} of {len(origins)} back-end servers are on '
-            f'private addresses ({addresses}'
-            f'{"…" if len({o["address"] for o in unreachable}) > 4 else ""}). '
+            f'private addresses, {len(distinct)} distinct ({addresses}'
+            f'{"…" if len(distinct) > 4 else ""}). '
             f'WaaS reaches origins over the internet and cannot route to these '
             f'as they stand. Each needs a publicly reachable address — with '
             f'firewall rules restricting it to WaaS — or a tunnel. This is a '

@@ -199,6 +199,11 @@
                     <td><code>{{ c.name }}</code>
                         {% if c.used_by %}
                         <div class="text-muted small">{{ c.used_by | join(', ') }}</div>
+                        {% else %}
+                        <div><span class="badge bg-secondary">{{ _('not bound to a service') }}</span></div>
+                        {% endif %}
+                        {% if c.issuer %}
+                        <div class="text-muted small">{{ _('issued by') }} {{ c.issuer }}</div>
                         {% endif %}
                     </td>
                     <td class="small">

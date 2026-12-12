@@ -15,7 +15,7 @@ from app.migration.parse import parse_export
 from app.migration.report import build_report
 from app.migration.sizing import build_sizing
 from app.migration.tls import (ACTION_REISSUE, ACTION_REPLACE, ACTION_UPLOAD,
-                               build_tls, covers)
+                               build_tls, covers, is_address_literal)
 
 NOW = datetime.datetime(2026, 12, 11, tzinfo=datetime.timezone.utc)
 
@@ -143,9 +143,25 @@ class TestCoversSemantics:
         assert not covers('*.example.com', 'a.b.example.com')
         assert not covers('*.example.com', 'example.com')
 
-    def test_sloppy_wildcard_is_a_suffix_match(self):
-        """Barracuda configs contain `*sb.example.com`; treat it as written."""
-        assert covers('*sb.example.com', 'foosb.example.com')
+    def test_sloppy_wildcard_is_a_dropped_dot_not_a_suffix_match(self):
+        """Barracuda writes `*sb.example.com` where TLS writes
+        `*.sb.example.com`.
+
+        This started as a suffix match — `*sb.example.com` covering
+        `foosb.example.com` — which the real export contradicts. There
+        `*sb.evolvenxt.com` sits in one allowed-domains list beside
+        `centene.sb.evolvenxt.com` and `centeneazure.sb.evolvenxt.com`, with a
+        `*.sb.evolvenxt.com` certificate bound to that very service. The
+        missing character is a dropped dot.
+
+        The strict reading is also the safe one: a genuine X.509
+        `*sb.example.com` has a wildcard that is not the whole leftmost label,
+        which RFC 6125 does not match, so reading it as a suffix would claim
+        coverage no client would honour.
+        """
+        assert covers('*sb.example.com', 'www.sb.example.com')
+        assert covers('*sb.example.com', '*.sb.example.com')
+        assert not covers('*sb.example.com', 'foosb.example.com')
 
     def test_blank_inputs(self):
         assert not covers('', 'a.example.com')
@@ -316,3 +332,59 @@ class TestReport:
         r = build_report(inventory_from([service('w', '10.0.0.1', '443')]),
                          now=NOW)
         assert any('DNS' in l for l in r['limitations'])
+
+
+class TestBarracudaWildcardAndAddressForms:
+    """All three pinned from a real export, where each produced a wrong
+    answer before being handled."""
+
+    @pytest.mark.parametrize('configured,cert_name,expected', [
+        # Barracuda writes a wildcard without the dot; the certificate writes
+        # it with one. Same family, and reporting it uncovered while the
+        # matching certificate sat in the same export was the bug.
+        ('*evolvenxt.com', '*.evolvenxt.com', True),
+        ('*sb.evolvenxt.com', '*.sb.evolvenxt.com', True),
+        ('*.evolvenxt.com', '*.evolvenxt.com', True),
+        # A wildcard certificate does not cover a more specific wildcard.
+        ('*sb.evolvenxt.com', '*.evolvenxt.com', False),
+        ('*.a.b.com', '*.b.com', False),
+        # Ordinary hostnames keep one-label TLS semantics.
+        ('www.evolvenxt.com', '*.evolvenxt.com', True),
+        ('a.b.evolvenxt.com', '*.evolvenxt.com', False),
+        ('evolvenxt.com', '*.evolvenxt.com', False),
+    ])
+    def test_wildcard_forms(self, configured, cert_name, expected):
+        assert covers(cert_name, configured) is expected
+
+    @pytest.mark.parametrize('value,expected', [
+        ('172.30.1.9', True), ('4.249.73.188', True), ('::1', True),
+        ('evolvenxt.com', False), ('*.evolvenxt.com', False), ('', False),
+    ])
+    def test_address_literals_are_recognised(self, value, expected):
+        assert is_address_literal(value) is expected
+
+    def test_addresses_do_not_count_as_uncovered_hostnames(self):
+        """A real allowed-domains list mixes names and addresses. An address
+        needs a different conversation, not a certificate."""
+        inventory = {'structural': {'certificates': []}}
+        sizing = {'services': [],
+                  'hostnames': ['app.example.com', '172.30.1.9', '4.249.73.188']}
+        result = build_tls(inventory, sizing)
+        assert result['uncovered_hostnames'] == ['app.example.com']
+        assert result['address_literals'] == ['172.30.1.9', '4.249.73.188']
+
+    def test_unused_certificates_are_separated_from_the_work(self):
+        """An appliance accumulates superseded certificates; counting them
+        makes the migration look bigger than it is."""
+        inventory = {'structural': {'certificates': [
+            {'payload': {'name': 'bound', 'allow_private_key_export': 'Yes',
+                         'signed_certificate': ''}},
+            {'payload': {'name': 'orphan', 'allow_private_key_export': 'Yes',
+                         'signed_certificate': ''}},
+        ]}}
+        sizing = {'services': [{'name': 'svc', 'certificate': 'bound'}],
+                  'hostnames': []}
+        result = build_tls(inventory, sizing)
+        assert result['count'] == 2
+        assert result['in_use_count'] == 1
+        assert result['unused'] == ['orphan']

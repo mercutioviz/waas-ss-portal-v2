@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import base64
 import datetime
+import ipaddress
 
 #: Per-certificate outcomes, worst first.
 ACTION_REISSUE = 'reissue'
@@ -92,6 +93,36 @@ def _expiry(cert):
     return value
 
 
+def normalise_configured_name(name):
+    """A configured `allowed-domains` entry in the form TLS would write it.
+
+    Barracuda writes a wildcard without the dot — `*evolvenxt.com`,
+    `*sb.evolvenxt.com` — where a certificate writes `*.evolvenxt.com`. The
+    two spellings mean the same family, and comparing them verbatim reported
+    a wildcard as uncovered while the matching wildcard certificate sat right
+    there in the same export.
+    """
+    text = str(name or '').strip().lower().rstrip('.')
+    if text.startswith('*') and not text.startswith('*.'):
+        return '*.' + text[1:]
+    return text
+
+
+def is_address_literal(name):
+    """Is this `allowed-domains` entry an IP address rather than a name?
+
+    Real configs contain both. An address is not a hostname, cannot appear on
+    a WaaS application, and must not be counted as a hostname needing a
+    certificate — it needs a different conversation entirely.
+    """
+    text = str(name or '').strip()
+    try:
+        ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    return True
+
+
 def covers(pattern, hostname):
     """Does a certificate name cover this hostname?
 
@@ -100,13 +131,23 @@ def covers(pattern, hostname):
     not the bare apex. Being strict here is the point: a coverage check that
     waves wildcards through would report every hostname as covered and find
     nothing.
+
+    A *configured name* may itself be a wildcard, because `allowed-domains`
+    holds patterns and not just hostnames. `*.example.com` covers
+    `*.example.com` and nothing broader: a wildcard certificate does not cover
+    a more specific wildcard, so `*.example.com` does not cover
+    `*.sb.example.com`.
     """
-    pattern = str(pattern or '').strip().lower().rstrip('.')
-    hostname = str(hostname or '').strip().lower().rstrip('.')
+    pattern = normalise_configured_name(pattern)
+    hostname = normalise_configured_name(hostname)
     if not pattern or not hostname:
         return False
     if pattern == hostname:
         return True
+    if hostname.startswith('*.'):
+        # Only an identical wildcard covers a wildcard; equality above is the
+        # whole of it. Anything else would overstate coverage.
+        return False
     if not pattern.startswith('*'):
         return False
     # Barracuda configs contain both `*.example.com` and the sloppier
@@ -195,8 +236,20 @@ def build_tls(inventory, sizing, now=None):
                               c['name']))
 
     all_names = [n for c in certs for n in c['names']]
-    uncovered = [h for h in hostnames
+    # `allowed-domains` holds address literals as well as names. They are not
+    # hostnames, cannot be put on a WaaS application and do not need a
+    # certificate, so they are reported separately rather than padding the
+    # uncovered list with four entries nobody can act on.
+    addresses = [h for h in hostnames if is_address_literal(h)]
+    names_only = [h for h in hostnames if not is_address_literal(h)]
+    uncovered = [h for h in names_only
                  if not any(covers(n, h) for n in all_names)]
+
+    # Only a certificate bound to a service is migration work. An appliance
+    # accumulates superseded certificates, and counting them makes the job
+    # look bigger than it is.
+    in_use = [c for c in certs if c['used_by']]
+    unused = [c['name'] for c in certs if not c['used_by']]
 
     no_key = [c['name'] for c in certs if c['action'] == ACTION_REISSUE]
     self_signed = [c['name'] for c in certs if c['self_signed']]
@@ -207,21 +260,33 @@ def build_tls(inventory, sizing, now=None):
     return {
         'certificates': certs,
         'count': len(certs),
+        'in_use_count': len(in_use),
+        'unused': unused,
         'no_private_key': no_key,
         'self_signed': self_signed,
         'expiring_soon': expiring,
         'expired': expired,
         'uncovered_hostnames': uncovered,
+        'address_literals': addresses,
         'notes': _notes(certs, no_key, self_signed, expired, expiring, uncovered,
-                        hostnames),
+                        names_only, unused, addresses),
     }
 
 
-def _notes(certs, no_key, self_signed, expired, expiring, uncovered, hostnames):
+def _notes(certs, no_key, self_signed, expired, expiring, uncovered, hostnames,
+           unused, addresses):
     notes = []
     if not certs:
         notes.append('No certificates in this export.')
         return notes
+
+    if unused:
+        notes.append(
+            f'{len(certs) - len(unused)} of {len(certs)} certificates are '
+            f'bound to a service; the other {len(unused)} are not in use '
+            f'({", ".join(unused[:3])}). Only the bound ones are migration '
+            f'work — check the rest are superseded rather than pending before '
+            f'leaving them behind.')
 
     unrecorded = [c for c in certs if not c['key_exportable_recorded']]
     if no_key:
@@ -242,13 +307,26 @@ def _notes(certs, no_key, self_signed, expired, expiring, uncovered, hostnames):
             f'allow_private_key_export at all; treat their key availability '
             f'as unknown rather than assuming either way.')
 
-    if expired:
-        notes.append(f'{len(expired)} certificate(s) have already expired: '
-                     f'{", ".join(expired[:3])}.')
-    if expiring:
-        notes.append(f'{len(expiring)} certificate(s) expire within 60 days: '
-                     f'{", ".join(expiring[:3])}. Decide whether to migrate or '
-                     f'renew first.')
+    # Expiry only has consequences for a certificate a service is using. An
+    # expired one sitting unbound is housekeeping; an expiring one in the
+    # datapath is a deadline that exists whether or not anyone migrates.
+    bound = {c['name'] for c in certs if c['used_by']}
+    for label, names, tail in (
+            ('have already expired', expired,
+             'Renew before migrating, or the new application starts broken.'),
+            ('expire within 60 days', expiring,
+             'Decide whether to migrate or renew first.')):
+        if not names:
+            continue
+        live = [n for n in names if n in bound]
+        idle = [n for n in names if n not in bound]
+        text = f'{len(names)} certificate(s) {label}: {", ".join(names[:3])}.'
+        if live:
+            text += (f' {len(live)} of them bound to a service '
+                     f'({", ".join(live[:3])}). {tail}')
+        if idle and not live:
+            text += ' None are bound to a service, so this is housekeeping.'
+        notes.append(text)
     if self_signed:
         notes.append(f'{len(self_signed)} certificate(s) are self-signed and '
                      f'will need replacing for public use.')
@@ -261,4 +339,11 @@ def _notes(certs, no_key, self_signed, expired, expiring, uncovered, hostnames):
     elif hostnames:
         notes.append('Every configured hostname is covered by a certificate in '
                      'this export.')
+    if addresses:
+        notes.append(
+            f'{len(addresses)} allowed-domains '
+            f'{"entry is an IP address" if len(addresses) == 1 else "entries are IP addresses"} '
+            f'rather than hostnames ({", ".join(addresses[:4])}). A WaaS '
+            f'application is addressed by hostname, so find out what reaches '
+            f'the site by address today and whether it still needs to.')
     return notes

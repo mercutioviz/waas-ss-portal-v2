@@ -372,6 +372,48 @@ or no certificate (candidate for a WaaS-managed certificate).
 
 ---
 
+## 4a. What the first real assessment corrected
+
+Running the finished report against the export it was designed from found
+three defects in the report, not the appliance. All three had the same shape:
+a number that looked precise and overstated the work.
+
+**Barracuda's wildcard is a dropped dot, not a suffix.** `covers()` read
+`*sb.example.com` as "anything ending `sb.example.com`", so it matched
+`foosb.example.com` and *failed* to match the `*.sb.example.com` certificate
+sitting in the same file. The export settles it: `*sb.evolvenxt.com` appears in
+one `allowed-domains` list beside `centene.sb.evolvenxt.com` and
+`centeneazure.sb.evolvenxt.com`, with `*.sb.evolvenxt.com` bound to that very
+service. `normalise_configured_name()` now inserts the dot. The strict reading
+is also the safe one — a real X.509 `*sb.example.com` has a wildcard that is
+not the whole leftmost label, which RFC 6125 does not match, so the suffix
+reading claimed coverage no client would honour.
+
+A configured name may itself be a wildcard, because `allowed-domains` holds
+patterns. Only an identical wildcard covers a wildcard: `*.example.com` does
+not cover `*.sb.example.com`.
+
+**`allowed-domains` holds IP addresses as well as names.** Three of them here,
+one of them public. They were being counted as hostnames needing a certificate,
+which is both wrong and unactionable. `is_address_literal()` splits them into
+their own finding — a WaaS application is addressed by hostname, so an address
+in that list is a question about what reaches the site today, not a certificate
+to buy.
+
+**Certificates not bound to a service are not migration work.** Three of five
+here are unbound, including the one expired certificate. Reporting "5
+certificates" more than doubled the apparent job. The count stays, but
+`in_use_count` and `unused` sit beside it, and expiry notes now say which
+expiring certificates are actually in the datapath — an unbound expired
+certificate is housekeeping, a bound one expiring in 21 days is a deadline that
+exists whether or not anyone migrates.
+
+The same correction applies in §5: six server objects resolve to **three
+distinct addresses**, and three is the number of machines someone has to make
+reachable.
+
+---
+
 ## 5. Origin reachability — the prerequisite nobody writes down
 
 `app/migration/reachability.py`. This was the first phase-3 item built, ahead of
