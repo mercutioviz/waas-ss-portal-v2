@@ -14,7 +14,7 @@ from app.migration.reachability import (HOSTNAME, LOOPBACK, PRIVATE, PUBLIC,
                                         UNKNOWN, build_reachability,
                                         classify_address)
 from app.migration.report import build_report
-from app.migration.sizing import build_sizing
+from app.migration.sizing import build_sizing, parent_target
 
 
 def inventory_from(entries):
@@ -140,3 +140,47 @@ class TestHeadlineOrdering:
         r = build_report(inv)
         assert r['headline']['blockers'] == 0
         assert r['reachability']['blocking'] is True
+
+
+class TestParentAttribution:
+    """`parent` is on every config entry in a real export, and it is the only
+    thing tying a back end — or a website-profile's hostnames — to a service.
+    One export is not enough to pin the syntax, so the matcher works on the
+    last path segment and these tests pin that tolerance deliberately."""
+
+    @pytest.mark.parametrize('parent', [
+        '/services/WEB-P-01-443',
+        'services/WEB-P-01-443',
+        '/vsites/default/services/WEB-P-01-443',
+        'WEB-P-01-443',
+        '/services/WEB-P-01-443/',
+        '/services/web-p-01-443',
+    ])
+    def test_every_plausible_parent_syntax_resolves(self, parent):
+        assert parent_target(parent) == 'web-p-01-443'
+
+    @pytest.mark.parametrize('parent', [None, '', '   ', '/', '///'])
+    def test_absent_parent_is_empty_not_an_error(self, parent):
+        assert parent_target(parent) == ''
+
+    def test_origins_are_grouped_under_their_service(self):
+        inventory = {'structural': {'servers': [
+            {'parent': '/services/web-443',
+             'payload': {'name': 'origin-a', 'ip-address': '172.30.3.5'}},
+            {'parent': '/services/other',
+             'payload': {'name': 'origin-b', 'ip-address': '172.30.3.6'}},
+        ]}}
+        sizing = {'services': [{'name': 'web-443', 'ip': '10.0.0.1'}]}
+        result = build_reachability(inventory, sizing)
+        by_name = {o['name']: o['service'] for o in result['origins']}
+        assert by_name['origin-a'] == 'web-443'
+        # Names a service not in this export: left blank, never guessed.
+        assert by_name['origin-b'] == ''
+
+    def test_a_missing_parent_does_not_lose_the_verdict(self):
+        """Grouping is the only thing an unresolvable parent costs."""
+        inventory = {'structural': {'servers': [
+            {'payload': {'name': 'origin', 'ip-address': '172.30.3.5'}}]}}
+        result = build_reachability(inventory, {'services': []})
+        assert result['origins'][0]['service'] == ''
+        assert result['blocking'] is True

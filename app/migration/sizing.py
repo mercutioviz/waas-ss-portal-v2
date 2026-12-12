@@ -51,6 +51,42 @@ def _hostnames_from_profiles(profiles):
     return seen
 
 
+def parent_target(parent):
+    """The object name a `parent` reference points at.
+
+    Barracuda writes it as a REST path — `/services/WEB-P-01-443` — but one
+    export is not enough to be sure of the syntax, so this takes the last
+    non-empty path segment and matches on that. A bare name, a leading slash,
+    a trailing slash and a longer path all resolve the same way, which is the
+    point: the link survives a format this feature has only seen once.
+    """
+    text = str(parent or '').strip().strip('/')
+    if not text:
+        return ''
+    return text.rsplit('/', 1)[-1].strip().lower()
+
+
+def _attribute_by_parent(objs, services):
+    """Map per-service objects onto services via their `parent` reference.
+
+    Returns `(by_service_name, matched, unmatched)`. An object whose parent
+    names nothing in this export is counted as unmatched rather than guessed
+    at — a hostname attributed to the wrong application is worse than one
+    reported as unattributed.
+    """
+    by_name = {s['name'].lower(): s['name'] for s in services if s['name']}
+    attributed, matched, unmatched = {}, 0, 0
+    for obj in objs:
+        target = parent_target(obj.get('parent'))
+        service_name = by_name.get(target)
+        if service_name is None:
+            unmatched += 1
+            continue
+        matched += 1
+        attributed.setdefault(service_name, []).append(obj)
+    return attributed, matched, unmatched
+
+
 def _service_facts(obj):
     p = obj.get('payload', {})
     return {
@@ -85,6 +121,14 @@ def build_sizing(inventory):
 
     hostnames = _hostnames_from_profiles(profiles)
     wildcards = [h for h in hostnames if '*' in h]
+
+    # Tie each website-profile's hostnames to the service that owns it. A
+    # website-profile carries no name of its own, so its `parent` is the only
+    # thing that says which site those hostnames belong to.
+    by_service, matched, unmatched = _attribute_by_parent(profiles, services)
+    for svc in services:
+        svc['hostnames'] = _hostnames_from_profiles(
+            by_service.get(svc['name'], []))
 
     # Ceiling: no merging at all, one application per service.
     ceiling = len(services)
@@ -130,6 +174,8 @@ def build_sizing(inventory):
         # order. The report turns this into a visible caveat rather than
         # letting a positional guess read as fact.
         'positional_attribution': bool(profiles) and not has_parent_key,
+        'attributed_profiles': matched,
+        'unattributed_profiles': unmatched,
         'profile_count': len(profiles),
         'notes': _notes(services, hostnames, wildcards, floor, ceiling),
     }

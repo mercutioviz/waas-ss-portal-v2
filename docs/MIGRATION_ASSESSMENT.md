@@ -65,7 +65,18 @@ until a second export confirms it.
 17,079 entries, all well-formed: no untyped and no unreadable entries. The
 documented shape holds. `Metadata` sits beside `config` and is where the
 appliance records its own provenance — the parser reads the firmware version
-from there, having found nothing version-like at the top level.
+from there, having found nothing version-like at the top level:
+
+```json
+{"Firmware Version": "12.3.0.011", "Hostname": "...", "Serial Number": "894080",
+ "System IP Address": "...", "Generation Time": "2026-12-11_08-22-52",
+ "Number of Objects": 17079}
+```
+
+Note the spelling: **title case with a space**. The key normaliser folded
+dashes but not spaces, so `"Firmware Version"` never matched `firmware_version`
+and every appliance was reported as version-unknown. Fixed, and pinned by a
+test over all four spellings.
 
 Operations are **not** all `CREATE`:
 
@@ -129,8 +140,31 @@ Counts cluster tellingly: types appearing **5×** are per-service
 `website-profile`, `ssl-client-authentication`…), **11×** are per-security-policy
 (`client-profile`, `cloaking`, `cookie-security`, `request-limits`,
 `url-protection`…), and **6×** are per-server (`in-band-health-checks`,
-`connection-pooling`, `ssl-policy`). That cardinality is how the parser can
-attribute an object to its parent without the export stating the relationship.
+`connection-pooling`, `ssl-policy`).
+
+**Every config entry carries a `parent`**, and it states the relationship that
+cardinality only hints at. The entry keys observed are
+`['operation', 'parent', 'payload', 'type']`. This was an open question through
+phase 1, and the answer was in the file all along: the parser recorded that the
+key existed but discarded its value, so the export had to be read twice before
+anything could use it.
+
+It matters because a `website-profile` payload has **no `name` of its own** —
+`parent` is the only thing tying the hostnames it holds to a service. Without
+it the report can list every hostname on the appliance but cannot say which
+application each belongs to. The same is true of `servers`: `parent` is what
+puts a back-end address behind the service it serves, which is what turns the
+reachability table in §5 from a flat list of addresses into a per-application
+answer.
+
+Barracuda writes it as a REST path (`/services/WEB-P-01-443`), but that is one
+export's worth of evidence, so `sizing.parent_target()` matches on the **last
+path segment** only: a bare name, a leading or trailing slash, a longer path
+and a different case all resolve the same way. A parent naming something absent
+from the export leaves the object unattributed rather than guessed at — a
+hostname filed under the wrong application is worse than one filed under none.
+File order (`position`) is retained as the fallback, and `positional_attribution`
+in the sizing result marks a report that had to rely on it.
 
 A `services` payload carries no hostname — it is `ip-address` + `port` +
 `certificate` + `group` + `vsite`:

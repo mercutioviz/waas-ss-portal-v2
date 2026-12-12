@@ -24,6 +24,8 @@ from __future__ import annotations
 
 import ipaddress
 
+from app.migration.sizing import parent_target
+
 #: What a single address means for reachability from a public cloud service.
 PUBLIC = 'public'
 PRIVATE = 'private'
@@ -70,16 +72,21 @@ def classify_address(value):
     return PUBLIC if addr.is_global else PRIVATE
 
 
-def _origin_facts(obj):
+def _origin_facts(obj, service_names):
     p = obj.get('payload', {})
     ip = str(p.get('ip-address') or '').strip()
     hostname = str(p.get('hostname') or '').strip()
     address = ip or hostname
+    # Which service this back end sits behind, via the entry's `parent`. An
+    # unresolvable parent leaves it blank rather than guessing: the address
+    # and its verdict are correct either way, and only the grouping is lost.
+    target = parent_target(obj.get('parent'))
     return {
         'name': str(p.get('name') or '').strip(),
         'address': address,
         'port': str(p.get('port') or '').strip(),
         'status': str(p.get('status') or '').strip(),
+        'service': service_names.get(target, ''),
         'kind': classify_address(address),
     }
 
@@ -87,7 +94,10 @@ def _origin_facts(obj):
 def build_reachability(inventory, sizing):
     """Origin and VIP reachability, derived from addresses in the export."""
     structural = inventory.get('structural') or {}
-    origins = [_origin_facts(o) for o in structural.get('servers', [])]
+    service_names = {s['name'].lower(): s['name']
+                     for s in sizing.get('services', []) if s.get('name')}
+    origins = [_origin_facts(o, service_names)
+               for o in structural.get('servers', [])]
 
     unreachable = [o for o in origins if o['kind'] in UNREACHABLE_KINDS]
     named = [o for o in origins if o['kind'] == HOSTNAME]

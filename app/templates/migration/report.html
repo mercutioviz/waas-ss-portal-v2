@@ -140,13 +140,18 @@
         {% if result.reachability.origins %}
         <table class="table table-sm mt-3 mb-0">
             <thead><tr>
-                <th>{{ _('Back-end server') }}</th><th>{{ _('Address') }}</th>
+                <th>{{ _('Back-end server') }}</th><th>{{ _('Service') }}</th>
+                <th>{{ _('Address') }}</th>
                 <th>{{ _('Port') }}</th><th>{{ _('Reachable from WaaS') }}</th>
             </tr></thead>
             <tbody>
             {% for o in result.reachability.origins %}
                 <tr>
                     <td class="small"><code>{{ o.name }}</code></td>
+                    <td class="small">
+                        {% if o.service %}<code>{{ o.service }}</code>
+                        {% else %}<span class="text-muted">—</span>{% endif %}
+                    </td>
                     <td class="small"><code>{{ o.address or '—' }}</code></td>
                     <td class="small">{{ o.port or '—' }}</td>
                     <td class="small">

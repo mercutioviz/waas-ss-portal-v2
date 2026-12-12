@@ -247,6 +247,29 @@ def split_type_path(raw):
     return head, (tail or None) if sep else None
 
 
+def _parent_of(entry):
+    """The entry's `parent` reference, as the file writes it.
+
+    Barracuda states it as a REST path (`/services/WEB-P-01-443`), but that is
+    one export's worth of evidence, so it is carried through as a string and
+    interpreted downstream rather than parsed into fields here. A non-string
+    parent is stringified so the inventory stays JSON-safe; an absent one is
+    `None`, which is the signal to fall back to file order.
+    """
+    if not isinstance(entry, dict):
+        return None
+    value = entry.get('parent')
+    if value is None or isinstance(value, (dict, list)):
+        return None if value is None else json.dumps(value)[:200]
+    text = str(value).strip()
+    return text[:200] or None
+
+
+def _normalise_key(key):
+    """Key names as written, flattened to the one spelling we match on."""
+    return str(key).strip().lower().replace('-', '_').replace(' ', '_')
+
+
 def find_version(doc, _depth=0):
     """The appliance firmware version, if the export records it.
 
@@ -255,7 +278,10 @@ def find_version(doc, _depth=0):
     """
     if not isinstance(doc, dict):
         return None
-    lowered = {str(k).strip().lower().replace('-', '_'): v for k, v in doc.items()}
+    # Spaces as well as dashes: the real export's Metadata block spells it
+    # "Firmware Version", in title case with a space. Normalising only `-`
+    # missed it and reported every appliance as version-unknown.
+    lowered = {_normalise_key(k): v for k, v in doc.items()}
     for key in _VERSION_KEYS:
         value = lowered.get(key)
         if isinstance(value, (str, int, float)) and str(value).strip():
@@ -399,12 +425,18 @@ def parse_export(raw):
         if obj_type in STRUCTURAL_TYPES:
             kept = structural.setdefault(obj_type, [])
             if len(kept) < MAX_STRUCTURAL_OBJECTS:
-                # `position` is kept because the export states no parent for
-                # per-service objects: a `website-profile` entry does not say
-                # which service it belongs to. File order is the only link
-                # available, so the report must be able to reason about it —
-                # and say that it is doing so.
+                # `parent` is the real link between a per-service object and
+                # its service — a `website-profile` entry carries no name of
+                # its own, so without it the hostnames it holds cannot be
+                # attributed to anything. It is kept verbatim, whatever shape
+                # it is in, rather than parsed here: one export is not enough
+                # to know the format, and a wrong guess loses the data.
+                #
+                # `position` is kept as the fallback for exports that omit it.
+                # File order is a far weaker link, so anything relying on it
+                # has to say so.
                 kept.append({'position': position, 'name': path_name,
+                             'parent': _parent_of(entry),
                              'operation': str(operation) if operation else None,
                              'payload': clean})
 

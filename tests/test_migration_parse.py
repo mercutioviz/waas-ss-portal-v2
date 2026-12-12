@@ -361,3 +361,57 @@ class TestPurity:
             source = path.read_text()
             assert 'import flask' not in source, path
             assert 'from flask' not in source, path
+
+
+class TestMetadataAndParent:
+    """Both pinned from the real export's actual spelling, which is not the
+    spelling that was guessed at first."""
+
+    def test_firmware_version_is_found_in_title_case_with_a_space(self):
+        """Regression: the real export writes "Firmware Version", and
+        normalising only dashes reported every appliance as version-unknown."""
+        raw = json.dumps({
+            'Metadata': {'Firmware Version': '12.3.0.011',
+                         'Serial Number': '894080'},
+            'config': [],
+        }).encode()
+        assert parse_export(raw)['appliance_version'] == '12.3.0.011'
+
+    @pytest.mark.parametrize('key', [
+        'Firmware Version', 'firmware-version', 'firmware_version', 'version'])
+    def test_version_key_spellings(self, key):
+        raw = json.dumps({'Metadata': {key: '9.9'}, 'config': []}).encode()
+        assert parse_export(raw)['appliance_version'] == '9.9'
+
+    def test_parent_is_retained_on_structural_objects(self):
+        """Without it a website-profile — which carries no name of its own —
+        cannot be tied to the service whose hostnames it holds."""
+        raw = json.dumps({'config': [
+            {'type': 'services', 'operation': 'CREATE',
+             'payload': {'name': 'web-443', 'ip-address': '10.0.0.1'}},
+            {'type': 'website-profile', 'operation': 'EDIT',
+             'parent': '/services/web-443',
+             'payload': {'allowed-domains': ['app.example.com']}},
+        ]}).encode()
+        result = parse_export(raw)
+        profile = result['structural']['website-profile'][0]
+        assert profile['parent'] == '/services/web-443'
+        assert 'parent' in result['envelope']['entry_keys']
+
+    def test_absent_parent_is_none_not_a_string(self):
+        raw = json.dumps({'config': [
+            {'type': 'services', 'payload': {'name': 'a'}}]}).encode()
+        assert result_parent(parse_export(raw)) is None
+
+    def test_a_structured_parent_is_kept_as_json_not_dropped(self):
+        """Defensive: one export is not enough to promise it is always a
+        string, and losing the link silently is the bad outcome."""
+        raw = json.dumps({'config': [
+            {'type': 'services', 'parent': {'type': 'vsites', 'name': 'x'},
+             'payload': {'name': 'a'}}]}).encode()
+        parent = result_parent(parse_export(raw))
+        assert parent and 'vsites' in parent
+
+
+def result_parent(result):
+    return result['structural']['services'][0]['parent']
