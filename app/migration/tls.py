@@ -23,6 +23,8 @@ import base64
 import datetime
 import ipaddress
 
+from app.migration.fields import field, is_recorded, text, truthy
+
 #: Per-certificate outcomes, worst first.
 ACTION_REISSUE = 'reissue'
 ACTION_REPLACE = 'replace'
@@ -91,6 +93,20 @@ def _expiry(cert):
         if value.tzinfo is None:
             value = value.replace(tzinfo=datetime.timezone.utc)
     return value
+
+
+#: Where a certificate came from in the export. 12.3 keeps server
+#: certificates under `certificates`; 10.x keeps them under
+#: `signed-certificate` / `self-signed-certificate` and uses `certificates`
+#: for the trusted CA store instead. Reporting a CA bundle as 25 server
+#: certificates awaiting migration is both wrong and alarming.
+SOURCE_CERTIFICATES = 'certificates'
+SOURCE_SIGNED = 'signed-certificate'
+SOURCE_SELF_SIGNED = 'self-signed-certificate'
+
+#: `category` on a `certificates` entry. Observed: `signed` (a server
+#: certificate, with a PEM blob) and `trusted` (a CA in the trust store).
+CATEGORY_TRUSTED = 'trusted'
 
 
 def normalise_configured_name(name):
@@ -163,25 +179,93 @@ def covers(pattern, hostname):
     return hostname.endswith(suffix)
 
 
-def _analyse_one(obj, services, now):
-    payload = obj.get('payload', {})
-    name = str(payload.get('name') or obj.get('name') or '').strip()
-    exportable_raw = str(payload.get('allow_private_key_export') or '').strip()
-    exportable = exportable_raw.lower() in ('yes', 'true', 'on', '1')
+def _declared_expiry(payload, now):
+    """Expiry as the appliance states it, for certificates with no blob.
 
-    cert = _decode_certificate(payload.get('signed_certificate'))
+    10.x stores server certificates as described fields rather than as PEM —
+    `expiry` reads `Apr 30 19:15:03 2021 GMT`, OpenSSL's own format. Parsing
+    it is the only way to get an expiry date out of those exports, and expiry
+    is half of what the TLS section is for.
+    """
+    raw = text(payload, 'expiry', 'not_after', 'valid_until')
+    if not raw:
+        return None
+    for fmt in ('%b %d %H:%M:%S %Y %Z', '%b %d %H:%M:%S %Y'):
+        try:
+            parsed = datetime.datetime.strptime(raw, fmt)
+        except ValueError:
+            continue
+        return parsed.replace(tzinfo=datetime.timezone.utc)
+    return None
+
+
+def _declared_names(payload):
+    """CN and SANs as stated, for certificates with no blob.
+
+    10.x writes SANs as `["DNS:staging.example.com"]`, so the prefix comes
+    off. A SAN of another type (`IP:`, `email:`) is dropped rather than
+    mangled into a hostname.
+    """
+    names = []
+    for raw in field(payload, 'san_certificate', 'sans', default=()) or ():
+        value = str(raw).strip()
+        if ':' in value:
+            kind, _, rest = value.partition(':')
+            if kind.strip().upper() != 'DNS':
+                continue
+            value = rest.strip()
+        if value:
+            names.append(value.lower())
+    return names
+
+
+def _analyse_one(obj, services, now, source=''):
+    payload = obj.get('payload', {})
+    name = text(payload, 'name') or str(obj.get('name') or '').strip()
+    # `field`, not a literal lookup: 12.3 writes `allow_private_key_export`
+    # and 10.x writes `allow-private-key-export`. Reading one spelling made
+    # the other generation's certificates all report "not recorded", which is
+    # the single most consequential field in this section.
+    exportable_recorded = is_recorded(payload, 'allow_private_key_export')
+    exportable = truthy(payload, 'allow_private_key_export')
+
+    cert = _decode_certificate(field(payload, 'signed_certificate', 'content'))
+    cert_name = name.lower()
     used_by = sorted(s['name'] for s in services
-                     if s.get('certificate') and s['certificate'] == name)
+                     if s.get('certificate')
+                     and s['certificate'].strip().lower() == cert_name)
 
     info = {
         'name': name,
+        'source': source,
         'used_by': used_by,
         'key_exportable': exportable,
-        'key_exportable_recorded': bool(exportable_raw),
+        'key_exportable_recorded': exportable_recorded,
         'readable': cert is not None,
         'common_name': '', 'sans': [], 'issuer': '', 'self_signed': None,
         'expires': None, 'days_remaining': None, 'expired': None,
     }
+
+    if cert is None:
+        # No PEM blob: fall back to what the appliance states about it. This
+        # is the normal case on 10.x, not a degraded one, so the fields it
+        # does give are read rather than the certificate being written off as
+        # unreadable.
+        declared_cn = text(payload, 'common_name')
+        declared_sans = _declared_names(payload)
+        expires = _declared_expiry(payload, now)
+        info.update({
+            'common_name': declared_cn,
+            'sans': declared_sans,
+            'self_signed': True if source == SOURCE_SELF_SIGNED else None,
+            'declared': bool(declared_cn or declared_sans or expires),
+        })
+        if expires is not None:
+            info.update({
+                'expires': expires.date().isoformat(),
+                'days_remaining': (expires - now).days,
+                'expired': expires <= now,
+            })
 
     if cert is not None:
         subject = _common_name(cert.subject)
@@ -215,22 +299,50 @@ def _action(info):
     """
     if info['key_exportable_recorded'] and not info['key_exportable']:
         return ACTION_REISSUE
-    if not info['readable'] or not info['key_exportable_recorded']:
+    # A certificate the appliance describes in fields rather than storing as
+    # PEM is not unreadable — 10.x stores every server certificate that way,
+    # and treating the normal case as a parse failure would file an entire
+    # firmware generation under "could not be read".
+    if not (info['readable'] or info.get('declared')):
+        return ACTION_UNKNOWN
+    if not info['key_exportable_recorded']:
         return ACTION_UNKNOWN
     if info['self_signed']:
         return ACTION_REPLACE
     return ACTION_UPLOAD
 
 
+def _certificate_objects(structural):
+    """Server certificates, wherever this firmware keeps them.
+
+    Returns `(server_certs, trusted_ca_count)`. On 12.3 everything is under
+    `certificates` with `category: signed`. On 10.x that type holds the
+    trusted CA store — 25 of them on one export — and the server
+    certificates live under `signed-certificate` and
+    `self-signed-certificate`.
+    """
+    objects, trusted = [], 0
+    for obj in structural.get('certificates', []) or []:
+        if text(obj.get('payload', {}), 'category').lower() == CATEGORY_TRUSTED:
+            trusted += 1
+            continue
+        objects.append((obj, SOURCE_CERTIFICATES))
+    for obj in structural.get('signed-certificate', []) or []:
+        objects.append((obj, SOURCE_SIGNED))
+    for obj in structural.get('self-signed-certificate', []) or []:
+        objects.append((obj, SOURCE_SELF_SIGNED))
+    return objects, trusted
+
+
 def build_tls(inventory, sizing, now=None):
     """Certificate inventory plus a hostname coverage check."""
     now = now or datetime.datetime.now(datetime.timezone.utc)
     structural = inventory.get('structural') or {}
-    raw = structural.get('certificates', [])
+    raw, trusted_ca_count = _certificate_objects(structural)
     services = sizing.get('services', [])
     hostnames = sizing.get('hostnames', [])
 
-    certs = [_analyse_one(o, services, now) for o in raw]
+    certs = [_analyse_one(o, services, now, source=source) for o, source in raw]
     certs.sort(key=lambda c: (c['action'] != ACTION_REISSUE,
                               c['action'] != ACTION_UNKNOWN,
                               c['name']))
@@ -260,6 +372,7 @@ def build_tls(inventory, sizing, now=None):
     return {
         'certificates': certs,
         'count': len(certs),
+        'trusted_ca_count': trusted_ca_count,
         'in_use_count': len(in_use),
         'unused': unused,
         'no_private_key': no_key,
@@ -269,16 +382,29 @@ def build_tls(inventory, sizing, now=None):
         'uncovered_hostnames': uncovered,
         'address_literals': addresses,
         'notes': _notes(certs, no_key, self_signed, expired, expiring, uncovered,
-                        names_only, unused, addresses),
+                        names_only, unused, addresses, trusted_ca_count),
     }
 
 
 def _notes(certs, no_key, self_signed, expired, expiring, uncovered, hostnames,
-           unused, addresses):
+           unused, addresses, trusted_ca_count=0):
     notes = []
+    ca_note = None
+    if trusted_ca_count:
+        # Said plainly because the count is large and alarming otherwise: one
+        # 10.x export carries 25 of these and none are migration work.
+        ca_note = (f'{trusted_ca_count} trusted CA certificate(s) are in the '
+                   f'appliance trust store. These are not server certificates '
+                   f'and are not migration work — they matter only if client '
+                   f'certificate authentication is in use, which WaaS has no '
+                   f'equivalent for in any case.')
     if not certs:
-        notes.append('No certificates in this export.')
+        notes.append('No server certificates in this export.')
+        if ca_note:
+            notes.append(ca_note)
         return notes
+    if ca_note:
+        notes.append(ca_note)
 
     if unused:
         notes.append(

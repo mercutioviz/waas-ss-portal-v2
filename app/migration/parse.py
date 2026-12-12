@@ -76,6 +76,26 @@ STRUCTURAL_TYPES = frozenset((
     'service-groups', 'vsites', 'security-policies', 'url-policies',
     'authentication', 'ssl-client-authentication', 'ssl-policy',
     'load-balancing', 'ftp-security',
+    # --- present on 10.x exports, absent from 12.3 ---
+    # The first export seen was 12.3 and had none of these, so the analyser
+    # was blind to them until older firmware arrived. Each is load-bearing:
+    #
+    # `content-rules` carry `host-match`, which is where hostnames live when
+    # `website-profile.allowed-domains` is empty — as it is on every 10.x
+    # export seen. Without them sizing reports zero hostnames and licensing
+    # concludes that everything fits.
+    # `content-rule-servers` are back ends belonging to a content rule rather
+    # than to the service; one export has these and no `servers` at all, so
+    # reachability reported "no back-end servers found" for an appliance that
+    # has one.
+    # `signed-certificate` and `self-signed-certificate` are how 10.x stores
+    # server certificates. On 12.3 they live under `certificates`, which on
+    # 10.x holds the trusted CA store instead.
+    # `authorization-policies` carry a `host` and name the access-control
+    # rules that WaaS has no equivalent for.
+    'content-rules', 'content-rule-servers',
+    'signed-certificate', 'self-signed-certificate',
+    'authorization-policies',
 ))
 
 #: Ceiling on retained payloads per structural type, so a pathological export

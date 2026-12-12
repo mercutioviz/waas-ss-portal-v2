@@ -24,6 +24,7 @@ from __future__ import annotations
 
 import ipaddress
 
+from app.migration.fields import text
 from app.migration.sizing import parent_target
 
 #: What a single address means for reachability from a public cloud service.
@@ -72,21 +73,29 @@ def classify_address(value):
     return PUBLIC if addr.is_global else PRIVATE
 
 
-def _origin_facts(obj, service_names):
+def _origin_facts(obj, service_names, via_content_rule=False):
     p = obj.get('payload', {})
-    ip = str(p.get('ip-address') or '').strip()
-    hostname = str(p.get('hostname') or '').strip()
-    address = ip or hostname
+    ip = text(p, 'ip_address')
+    hostname = text(p, 'hostname')
+    # `identifier` says which of the two the operator actually configured.
+    # A back end named by hostname — one real export points at an AWS NLB —
+    # is a different migration question from one named by address, so the
+    # name wins when the appliance says that is what it is going by.
+    if text(p, 'identifier').lower() == 'hostname' and hostname:
+        address = hostname
+    else:
+        address = ip or hostname
     # Which service this back end sits behind, via the entry's `parent`. An
     # unresolvable parent leaves it blank rather than guessing: the address
     # and its verdict are correct either way, and only the grouping is lost.
     target = parent_target(obj.get('parent'))
     return {
-        'name': str(p.get('name') or '').strip(),
+        'name': text(p, 'name'),
         'address': address,
-        'port': str(p.get('port') or '').strip(),
-        'status': str(p.get('status') or '').strip(),
+        'port': text(p, 'port'),
+        'status': text(p, 'status'),
         'service': service_names.get(target, ''),
+        'via_content_rule': via_content_rule,
         'kind': classify_address(address),
     }
 
@@ -96,8 +105,15 @@ def build_reachability(inventory, sizing):
     structural = inventory.get('structural') or {}
     service_names = {s['name'].lower(): s['name']
                      for s in sizing.get('services', []) if s.get('name')}
+    # Two sources. A back end can belong to the service directly (`servers`)
+    # or to a content rule under it (`content-rule-servers`). One 10.x export
+    # has only the latter, and reading `servers` alone reported "no back-end
+    # servers found in this export" for an appliance that has one — the most
+    # consequential finding in the report, silently absent.
     origins = [_origin_facts(o, service_names)
                for o in structural.get('servers', [])]
+    origins += [_origin_facts(o, service_names, via_content_rule=True)
+                for o in structural.get('content-rule-servers', [])]
 
     unreachable = [o for o in origins if o['kind'] in UNREACHABLE_KINDS]
     named = [o for o in origins if o['kind'] == HOSTNAME]

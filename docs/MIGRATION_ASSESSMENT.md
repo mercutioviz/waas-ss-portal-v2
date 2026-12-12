@@ -23,7 +23,7 @@ certificate upload. See the development plan for the full design.
 | Phase | Scope | State |
 |-------|-------|-------|
 | 1 | Upload, parser, scrubber, object inventory report | **done** |
-| 0 | Format study against a real export (§1) | **done** — one export, 12.3.0.011 |
+| 0 | Format study against real exports (§1, §1a) | **done** — four exports, 10.0.1 → 12.3.0 |
 | 2 | Capability table, sizing, TLS section, headline (§2–§4) | **done** |
 | 3 | Origin reachability (§5), tier fit (§6), live check (§7), customer view (§8) | **done** |
 
@@ -214,6 +214,64 @@ This is the designed failure mode working: because redaction keeps the field
 
 ---
 
+## 1a. What three 10.x exports changed
+
+The first three months of this feature were built against **one** export, from
+firmware 12.3.0.011. Three more arrived from 10.0.1.011, 10.1.0.007 and
+10.1.1.015 — a six-year span backwards — and between them carried **18 types
+the capability table had never seen**.
+
+The envelope itself held perfectly: same `{Metadata, config}`, same entry keys
+including `parent`, zero untyped and zero unreadable entries across all four.
+The `type`-is-a-path rule held. The format is stable.
+
+What did not hold was every assumption about *where things live*. Each of these
+made the report state something false rather than merely incomplete, which is
+the distinction that matters:
+
+**`ip-address` is `bwaf::SYSTEM_IP`.** Not an address — a macro the appliance
+resolves at runtime, and the value of `ip-address` on every 10.x service seen.
+Read literally it gave every service on an appliance the same "VIP", so
+`_merge_key` collapsed four distinct services into one application. The export
+does record the real value, in `Metadata.System IP Address`, so the macro
+resolves; where it cannot, services no longer merge at all, because
+over-merging understates the application count a customer is billed on.
+
+**Hostnames are in `content-rules.host-match`.** `website-profile.allowed-domains`
+is `[]` on every 10.x export seen. Reading only that one, the report said these
+appliances served *no hostnames* — and licensing then cheerfully concluded that
+every application fit every tier, because zero domains breaches no limit.
+`content-rules` is the structure the original development plan predicted and
+12.3 happened not to use.
+
+**Back ends can be `content-rule-servers`.** One export has these and no
+`servers` type at all, so origin reachability — the most consequential finding
+in the report — printed "No back-end servers found in this export" for an
+appliance that has one. They also carry an `identifier` field saying whether
+the operator configured a name or an address; one points at an AWS NLB by
+hostname.
+
+**Server certificates are not in `certificates` on 10.x.** That type holds the
+**trusted CA store** — one export has 25 of them — while server certificates
+live under `signed-certificate` and `self-signed-certificate`, described as
+fields rather than stored as PEM. The report said "25 certificates, 0 bound to
+a service", which is alarming and wrong in both halves. `category` is the
+discriminator and 12.3 carries it too (`signed` there).
+
+**The same field is spelled two ways.** 12.3 writes
+`allow_private_key_export`; 10.x writes `allow-private-key-export`. A literal
+lookup does not fail on the other spelling — it reads `None` and carries on, so
+the single most consequential field in the TLS section silently became "not
+recorded" on every pre-12 export. All payload access now goes through
+`app/migration/fields.py`; **a literal `payload.get()` on an appliance payload
+is a latent firmware bug.**
+
+These exports also produced the first live example of a certificate with
+`allow-private-key-export: No` — the headline TLS risk this feature was built
+around, never actually seen until now.
+
+---
+
 ## 2. The WaaS side of the capability table
 
 The capability table maps each appliance object type to a verdict: `CARRIED`
@@ -276,6 +334,38 @@ Load balancing is the model for how this table should behave: do not emit
 algorithm against that four-value enum and emit a finding **only** for a service
 whose algorithm has no counterpart. Evidence-weighted, per object, with the
 service named.
+
+### 2.1a Corrected: client certificate authentication is not a blocker
+
+`App | Trusted CA` was flagged in the first pass as "exists and could not be
+read from the spec; verify before quoting this", and `ssl-client-authentication`
+was marked `NO_EQUIVALENT / UNVERIFIED` around it. It has now been read:
+
+```
+/applications/{appName}/trusted-ca/
+  { "ca_certificates": [CACertificate], "enabled": bool }
+```
+
+A per-application CA list with an enable flag. In a reverse proxy that exists
+for one purpose — validating client certificates. So the trust anchors **do**
+carry, and the entry is now `RESHAPED / VERIFIED`. What does not carry is the
+appliance's enforcement detail (which URLs demand a certificate) and
+revocation: no CRL or OCSP endpoint appears anywhere in the v4 spec, so
+`client-certificate-crls` stays `NO_EQUIVALENT` and a revoked client
+certificate would still be accepted.
+
+That single correction removes a blocker from every export using client
+certificates — three of the four on file. It is also the clearest argument for
+the table's design: `lookup()` returning `None` for an unmapped type, and
+`UNVERIFIED` being visible rather than hidden, is what made this findable
+instead of quietly wrong forever.
+
+Two more provisional gaps from the development plan fell the same way. Custom
+attack definitions are **not** a gap —
+`/app_groups/{name}/attack_types/groups/{group}/patterns/{pattern}/` takes the
+regex, scoped to an app group rather than globally. Nor are trusted hosts
+(`/applications/{appName}/trusted_hosts/hosts/`) or URL ACLs
+(`App | Url Access and Redirects`).
 
 ### 2.2 The confirmed gap: end-user authentication
 

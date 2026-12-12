@@ -9,7 +9,7 @@ import pytest
 
 from app.migration.capability import (CAPABILITIES, CARRIED, LEARNED,
                                       NO_EQUIVALENT, NOT_APPLICABLE, RESHAPED,
-                                      QUIET_VERDICTS, UNVERIFIED,
+                                      QUIET_VERDICTS, UNVERIFIED, VERIFIED,
                                       VERDICT_LABELS, lookup, unmapped_types)
 
 #: Every root type observed in the first real export (16.4MB, 12.3.0.011).
@@ -106,15 +106,38 @@ class TestTheVerdictsThatMatter:
             'this gets answered wrongly')
 
     @pytest.mark.parametrize('name', [
-        'samlsp-service', 'ssl-client-authentication', 'ftp-security',
-        'ocsp-stapling', 'instant-ssl', 'websocket-policies', 'supply-chain',
+        'samlsp-service', 'saml-services', 'saml-identity-providers',
+        'authorization-policies', 'client-certificate-crls',
+        'ftp-security', 'ocsp-stapling', 'instant-ssl',
+        'websocket-policies', 'supply-chain',
     ])
     def test_confirmed_gaps(self, name):
         assert lookup(name).verdict == NO_EQUIVALENT
 
+    def test_client_certificate_auth_was_downgraded_from_a_gap(self):
+        """Corrected after `App | Trusted CA` was finally read.
+
+        `/applications/{appName}/trusted-ca/` takes a CA list with an enable
+        flag, which in a reverse proxy exists to validate client
+        certificates. The trust anchors carry; only the enforcement detail
+        and revocation checking do not. The earlier NO_EQUIVALENT overstated
+        the gap by a whole blocker on every export using client certs.
+        """
+        cap = lookup('ssl-client-authentication')
+        assert cap.verdict == RESHAPED
+        assert cap.confidence == VERIFIED
+        assert 'Trusted CA' in cap.waas
+        # Revocation is the part that genuinely does not carry, and the note
+        # has to keep saying so or the correction becomes an overcorrection.
+        assert 'revocation' in cap.note.lower()
+        assert lookup('client-certificate-crls').verdict == NO_EQUIVALENT
+
     @pytest.mark.parametrize('name', [
         'caching', 'compression', 'load-balancing', 'connection-pooling',
         'internal-attack-patterns', 'custom-parameter-classes',
+        # Corrects the development plan, which listed custom attack
+        # definitions and trusted hosts among the likely gaps.
+        'attack-types', 'attack-patterns', 'trusted-hosts', 'url-acls',
     ])
     def test_features_that_are_not_gaps(self, name):
         """Each of these was assumed to be a gap before the spec was read."""

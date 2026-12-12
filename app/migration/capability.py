@@ -140,14 +140,21 @@ _ENTRIES = (
        source=_SPEC_ABSENT,
        note='Part of the same gap as authentication: WaaS cannot act as a SAML '
             'service provider.'),
+    # Corrected after reading `App | Trusted CA`, which the first pass left
+    # unread and guessed around. `/applications/{appName}/trusted-ca/` takes
+    # `{ca_certificates: [CACertificate], enabled: bool}` — a per-application
+    # CA trust store with an on/off switch, which in a reverse proxy has no
+    # purpose other than validating client certificates. So the trust anchors
+    # do carry, and the previous NO_EQUIVALENT overstated the gap by a whole
+    # blocker on every export that uses client certificates.
     _c('ssl-client-authentication', 'SSL client certificate authentication',
-       NO_EQUIVALENT, source=_SPEC, confidence=UNVERIFIED,
-       note='WaaS exposes client-certificate fields, but every one found is '
-            'back-end facing — the certificate WaaS presents to the origin, '
-            'beside validate_server_certificate and client_private_key. '
-            'Authenticating end users by certificate appears unsupported. '
-            'An "App | Trusted CA" tag exists and could not be read from the '
-            'spec; verify against a live account before quoting this.'),
+       RESHAPED, waas='App | Trusted CA', source=_SPEC, confidence=VERIFIED,
+       note='The trust anchors carry: a WaaS application holds a CA list with '
+            'an enable flag. What does not carry is the appliance\'s '
+            'enforcement detail — which URLs demand a certificate, and '
+            'revocation checking, since no CRL or OCSP endpoint exists '
+            'anywhere in the v4 spec. Expect the trust store to import and '
+            'the per-URL rules to be rebuilt by hand.'),
     _c('ftp-security', 'FTP service security', NO_EQUIVALENT,
        source=_SPEC, note='WaaS protects HTTP applications only. A non-HTTP '
                           'service has nowhere to go and needs a different answer entirely.'),
@@ -391,6 +398,121 @@ _ENTRIES = (
     _c('azure-config', 'Azure deployment configuration', NOT_APPLICABLE, source=_APPLIANCE),
     _c('waas-account', 'Linked WaaS account', NOT_APPLICABLE, source=_APPLIANCE,
        note='The appliance\'s own link to WaaS, not configuration to migrate.'),
+
+    # --- Types seen only on 10.x firmware -----------------------------------
+    #
+    # The table was built from a single 12.3 export and had no entry for any
+    # of these, so three older exports arrived with 18 unmapped types between
+    # them. They are not exotic: `content-rules` is the structure the original
+    # plan predicted and 12.3 happened not to use, and the certificate types
+    # are simply where 10.x keeps what 12.3 keeps elsewhere. The lesson is
+    # that `lookup()` returning None was right — an absent entry read as a gap
+    # in the analyser, not as a clean bill of health.
+
+    _c('content-rules', 'Content rules (host/URL matched rule groups)',
+       RESHAPED, waas='App | Traffic Rules, or separate applications',
+       source=_SPEC, confidence=VERIFIED,
+       note='A content rule matches on host and URL and carries its own '
+            'server pool and security policy. This is the structure that '
+            'decides the application count: rules sharing a back end become '
+            'traffic rules on one WaaS application, rules with divergent back '
+            'ends become separate applications. It is also where the hostname '
+            'lives when website-profile carries none, which on 10.x is '
+            'always.'),
+    _c('content-rule-servers', 'Content rule back-end servers', CARRIED,
+       waas='App | Servers', native_import=True, source=_SPEC,
+       confidence=VERIFIED,
+       note='Back ends belonging to a content rule rather than to the service '
+            'directly. One export has these and no `servers` at all.'),
+
+    _c('signed-certificate', 'Signed server certificates (10.x)', CARRIED,
+       waas='App | SNI Certificate', source=_SPEC, confidence=VERIFIED,
+       note='Where 10.x keeps CA-signed server certificates. On 12.3 these '
+            'live under `certificates` with category `signed`.'),
+    _c('self-signed-certificate', 'Self-signed server certificates (10.x)',
+       RESHAPED, waas='App | SNI Certificate', source=_SPEC,
+       confidence=VERIFIED,
+       note='Carries, but a self-signed certificate is not usable publicly — '
+            'each needs replacing with a real one or a WaaS-managed '
+            'certificate before cutover.'),
+    _c('trusted-management-certificate', 'Management interface certificate',
+       NOT_APPLICABLE, source=_APPLIANCE,
+       note='The certificate the appliance presents on its own admin UI. '
+            'WaaS has no appliance to administer.'),
+
+    _c('saml-services', 'SAML service provider configuration', NO_EQUIVALENT,
+       source=_SPEC_ABSENT, confidence=VERIFIED,
+       note='"saml" does not appear in the v4 spec. Same gap as '
+            '`samlsp-service` on 12.3 — the type was renamed between '
+            'firmwares, and both are end-user authentication, which WaaS does '
+            'not do.'),
+    _c('saml-identity-providers', 'SAML identity providers', NO_EQUIVALENT,
+       source=_SPEC_ABSENT, confidence=VERIFIED,
+       note='The IdP metadata behind the SAML service. Nothing in WaaS '
+            'consumes it.'),
+    _c('authorization-policies', 'Authorization policies (per-URL access '
+       'control)', NO_EQUIVALENT, source=_SPEC_ABSENT, confidence=VERIFIED,
+       note='Which authenticated groups may reach which URLs. It presupposes '
+            'authentication, which WaaS has no equivalent for, so the whole '
+            'policy has to live somewhere else — at the origin, or in front '
+            'of WaaS.'),
+    _c('client-certificate-crls', 'Client certificate revocation lists',
+       NO_EQUIVALENT, source=_SPEC_ABSENT, confidence=VERIFIED,
+       note='No CRL or OCSP endpoint exists anywhere in the v4 spec. The '
+            'trusted CA list carries (see `ssl-client-authentication`), but '
+            'revocation checking does not, so a revoked client certificate '
+            'would still be accepted.'),
+
+    _c('trusted-hosts', 'Trusted hosts', CARRIED,
+       waas='App | Trusted Hosts', native_import=True, source=_SPEC,
+       confidence=VERIFIED,
+       note='`/applications/{appName}/trusted_hosts/hosts/` takes the same '
+            'address-and-mask entries.'),
+    _c('trusted-host-groups', 'Trusted host groups', CARRIED,
+       waas='App | Trusted Hosts', source=_SPEC, confidence=VERIFIED,
+       note='The grouping container for the above.'),
+    _c('url-acls', 'URL access control lists', CARRIED,
+       waas='App | Url Access and Redirects', native_import=True,
+       source=_SPEC, confidence=VERIFIED,
+       note='Allow/deny by URL with a redirect or response page, which is '
+            'what the WaaS tag covers.'),
+    _c('geoip-allowed-networks', 'Geo-IP allow list', RESHAPED,
+       waas='App | Trusted Hosts / App | IP Reputation', source=_SPEC,
+       confidence=INFERRED,
+       note='Despite the name these entries are plain address-and-mask allow '
+            'rules — one export uses 88 of them to exempt a CI system\'s '
+            'egress addresses. WaaS expresses that as trusted hosts or IP '
+            'reputation exceptions rather than as a geo setting, so it '
+            'carries but lands somewhere else.'),
+
+    # Corrects the development plan, which listed custom attack definitions
+    # among the likely gaps. They are not: the spec has a full nested path
+    # for them, scoped to an app group rather than globally.
+    _c('attack-types', 'Custom attack types', RESHAPED,
+       waas='AppGroup | Attack Types', source=_SPEC, confidence=VERIFIED,
+       note='`/app_groups/{name}/attack_types/` exists. The scope changes — '
+            'appliance attack types are global, WaaS scopes them to an app '
+            'group — so they carry but have to be placed deliberately.'),
+    _c('attack-patterns', 'Custom attack patterns', RESHAPED,
+       waas='AppGroup | Attack Types › groups › patterns', source=_SPEC,
+       confidence=VERIFIED,
+       note='`/app_groups/{name}/attack_types/groups/{group}/patterns/` takes '
+            'the regex. Same app-group scoping as the attack type that owns '
+            'it.'),
+
+    _c('form-learning-advanced-settings', 'Form learning settings', LEARNED,
+       source=_APPLIANCE,
+       note='Tuning for the appliance\'s own form profiling. WaaS relearns '
+            'rather than importing, so the settings have nowhere to go and '
+            'nothing is lost.'),
+    _c('dns', 'Appliance DNS resolvers', NOT_APPLICABLE, source=_APPLIANCE,
+       note='Which resolvers the appliance itself uses.'),
+    _c('local-hosts', 'Appliance hosts file', NOT_APPLICABLE,
+       source=_APPLIANCE,
+       note='Static name-to-address overrides for the appliance\'s own '
+            'lookups. Worth a glance before cutover though: an origin '
+            'resolved by a hosts-file entry will not resolve the same way '
+            'from WaaS.'),
 )
 
 #: `type` → `Capability`.
