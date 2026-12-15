@@ -23,7 +23,7 @@ certificate upload. See the development plan for the full design.
 | Phase | Scope | State |
 |-------|-------|-------|
 | 1 | Upload, parser, scrubber, object inventory report | **done** |
-| 0 | Format study against real exports (§1, §1a) | **done** — four exports, 10.0.1 → 12.3.0 |
+| 0 | Format study against real exports (§1, §1a, §1b) | **done** — five exports, 10.0.1 → 12.3.0 |
 | 2 | Capability table, sizing, TLS section, headline (§2–§4) | **done** |
 | 3 | Origin reachability (§5), tier fit (§6), live check (§7), customer view (§8) | **done** |
 
@@ -269,6 +269,81 @@ is a latent firmware bug.**
 These exports also produced the first live example of a certificate with
 `allow-private-key-export: No` — the headline TLS risk this feature was built
 around, never actually seen until now.
+
+---
+
+## 1b. What a 12.0 export changed: presence is not enablement
+
+A fifth export arrived from firmware 12.0.0.006 — 80 services, 22,851 objects —
+and exposed a flaw that had been in every report since the first one, hidden
+until an appliance big enough to make it obvious showed up.
+
+The report's nine "blockers" were counted **by object**. The appliance writes
+one `ftp-security`, one `authentication`, one `ocsp-stapling` and one
+`ssl-client-authentication` object **per service, whether or not the feature is
+used**. So the report said:
+
+> Authentication (LDAP / Kerberos / SAML / local) — 80 objects — no WaaS
+> equivalent. *On a migration this is normally the largest single piece of
+> work.*
+
+while the export said `status: "Off"` on all 80, `authentication-service:
+"internal"` on all 80. Same for FTP security (`attack-prevention-status: "No"`
+×80) and client certificate authentication (`client-authentication: "Disable"`
+×80). The headline led with *"OCSP stapling is configured on 98 objects"* when
+the sampled value was `"No"`.
+
+**`operation: EDIT` does not rescue this.** All 98 OCSP objects are `EDIT` and
+all read `No` — §1's "a human changed this" signal is about the object, not the
+setting.
+
+### The gate
+
+Each such type carries its own on/off field, and they do not agree on
+vocabulary: `Yes`/`No` for FTP attack prevention, `On`/`Off` for Instant SSL,
+`Enable`/`Disable` for client authentication. `Capability.gate` names the field
+per type; `capability.gate_is_on()` owns the vocabulary.
+
+Two deliberate asymmetries, both in the same direction:
+
+- A gate value in neither vocabulary counts as **on**.
+- A payload that does not mention the gate at all counts as **on**.
+
+A gap reported on a service that turns out not to use the feature costs a
+conversation. A gap suppressed because the appliance spelled its flag a way
+this table has not seen costs the customer a surprise after signing.
+
+### Where the count comes from
+
+`parse.py` tallies the distinct values of every string field, capped at
+`MAX_FIELD_VALUES` (past the cap the tally is dropped entirely, not truncated —
+a partial tally reads like a complete one). So an inventory parsed today
+answers "how many objects set this to No" directly.
+
+Inventories saved before that existed cannot be re-parsed: **the uploaded file
+is never stored**. For those, enablement falls back to the retained structural
+payloads, which covers the types in `STRUCTURAL_TYPES` and no others. Where
+neither is available the finding keeps its object count and `build_limitations`
+says so in those words, naming the affected findings — the one outcome worse
+than an object count is an object count that looks like a corrected one.
+
+A type gated off on every object does not vanish: it moves to `not_enabled` and
+renders under "Present but switched off", with the field that was read and the
+evidence it came from. "We looked and it is off" and "we did not look" are
+different answers, and silence reads as the second.
+
+**Do not set a `gate` on a type whose every object is something somebody
+created** — a security policy, a rewrite rule, a certificate. There the object
+count *is* the answer.
+
+### The replay
+
+`scripts/migration_replay.py` re-runs every stored assessment through the
+current table (`--commit` to persist; the per-assessment route is
+`POST /migration/<id>/rebuild`). Across the six assessments on file it removed
+**12 blockers and 5 decisions** that were features nobody had switched on. It
+also sharpened a true positive the object count had buried: on the Finxera
+export, authentication is enabled on **1** of 4 services, not 4.
 
 ---
 

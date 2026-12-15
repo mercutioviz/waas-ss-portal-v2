@@ -70,6 +70,32 @@ _APPLIANCE = 'Appliance-only concept; nothing to migrate'
 _EXPORT = 'Observed in a real export, 12.3.0.011'
 
 
+#: Gate values meaning the feature is switched **off**. The appliance is not
+#: consistent about which pair it uses — `Yes`/`No` for FTP attack prevention,
+#: `On`/`Off` for Instant SSL, `Enable`/`Disable` for client authentication —
+#: so both halves of all three are here.
+#:
+#: Only the off side is enumerated. Listing the on side too would make a value
+#: in neither set a third outcome needing its own handling, and `gate_is_on`
+#: deliberately has only two: see its docstring for why the unknown case has
+#: to land on "on".
+_GATE_OFF = frozenset(('no', 'off', 'false', '0', 'disable', 'disabled',
+                       'inactive', ''))
+
+
+def gate_is_on(value):
+    """Does this gate value mean the feature is in use?
+
+    **An unrecognised value counts as on.** A gap reported on a service that
+    turns out not to use the feature costs a conversation; a gap suppressed
+    because the appliance spelled its flag a way this table has not seen costs
+    the customer a surprise after the contract is signed. The asymmetry is the
+    whole reason this returns True by default.
+    """
+    text = str(value if value is not None else '').strip().lower()
+    return text not in _GATE_OFF
+
+
 @dataclass(frozen=True)
 class Capability:
     """One appliance object type's verdict."""
@@ -81,6 +107,15 @@ class Capability:
     source: str = ''
     confidence: str = VERIFIED
     native_import: bool = False
+    #: Payload field that says whether this feature is actually switched on.
+    #:
+    #: Set it on any type the appliance writes **once per service regardless
+    #: of use** — the per-service sub-objects. Without it the report counts
+    #: objects and calls a feature configured on every service in the
+    #: appliance when the export says it is off on all of them. Leave it empty
+    #: where every object of the type is a thing somebody created (a security
+    #: policy, a rewrite rule): there the object count *is* the answer.
+    gate: str = ''
 
     @property
     def is_gap(self):
@@ -128,7 +163,7 @@ _ENTRIES = (
 
     # --- The gaps that decide the project ---
     _c('authentication', 'Authentication (LDAP / Kerberos / SAML / local)',
-       NO_EQUIVALENT, source=_SPEC_ABSENT, confidence=VERIFIED,
+       NO_EQUIVALENT, gate='status', source=_SPEC_ABSENT, confidence=VERIFIED,
        note='WaaS has no authentication or access-control surface at all — no '
             'tag group, and radius, saml, kerberos, oauth and access_control '
             'appear nowhere in either API spec. (A grep for "ldap" returns hits, '
@@ -136,7 +171,7 @@ _ENTRIES = (
             'on the appliance to log users in needs that moved to the '
             'application itself or to an identity proxy in front of WaaS. On a '
             'migration this is normally the largest single piece of work.'),
-    _c('samlsp-service', 'SAML service provider', NO_EQUIVALENT,
+    _c('samlsp-service', 'SAML service provider', NO_EQUIVALENT, gate='enable-sso',
        source=_SPEC_ABSENT,
        note='Part of the same gap as authentication: WaaS cannot act as a SAML '
             'service provider.'),
@@ -148,27 +183,27 @@ _ENTRIES = (
     # do carry, and the previous NO_EQUIVALENT overstated the gap by a whole
     # blocker on every export that uses client certificates.
     _c('ssl-client-authentication', 'SSL client certificate authentication',
-       RESHAPED, waas='App | Trusted CA', source=_SPEC, confidence=VERIFIED,
+       RESHAPED, gate='client-authentication', waas='App | Trusted CA', source=_SPEC, confidence=VERIFIED,
        note='The trust anchors carry: a WaaS application holds a CA list with '
             'an enable flag. What does not carry is the appliance\'s '
             'enforcement detail — which URLs demand a certificate, and '
             'revocation checking, since no CRL or OCSP endpoint exists '
             'anywhere in the v4 spec. Expect the trust store to import and '
             'the per-URL rules to be rebuilt by hand.'),
-    _c('ftp-security', 'FTP service security', NO_EQUIVALENT,
+    _c('ftp-security', 'FTP service security', NO_EQUIVALENT, gate='attack-prevention-status',
        source=_SPEC, note='WaaS protects HTTP applications only. A non-HTTP '
                           'service has nowhere to go and needs a different answer entirely.'),
-    _c('ocsp-stapling', 'OCSP stapling', NO_EQUIVALENT,
+    _c('ocsp-stapling', 'OCSP stapling', NO_EQUIVALENT, gate='ocsp-stapling',
        source=_SPEC_ABSENT, note='"ocsp" does not appear in the v4 spec.'),
-    _c('ssl-ocsp', 'OCSP certificate validation', NO_EQUIVALENT,
+    _c('ssl-ocsp', 'OCSP certificate validation', NO_EQUIVALENT, gate='enable',
        source=_SPEC_ABSENT),
-    _c('instant-ssl', 'Instant SSL', NO_EQUIVALENT,
+    _c('instant-ssl', 'Instant SSL', NO_EQUIVALENT, gate='status',
        source=_SPEC_ABSENT,
        note='The appliance rewrites in-page links to HTTPS. Achievable in WaaS '
             'only by writing response body rewrites by hand.'),
-    _c('supply-chain', 'Supply chain protection', NO_EQUIVALENT,
+    _c('supply-chain', 'Supply chain protection', NO_EQUIVALENT, gate='status',
        source=_SPEC_ABSENT),
-    _c('websocket-policies', 'WebSocket policies', NO_EQUIVALENT,
+    _c('websocket-policies', 'WebSocket policies', NO_EQUIVALENT, gate='status',
        source=_SPEC_ABSENT, confidence=VERIFIED,
        note='"websocket" matches only the Swagger page\'s own telemetry '
             'JavaScript, not the API document.'),
@@ -261,7 +296,7 @@ _ENTRIES = (
        source=_SPEC),
     _c('client-profile', 'Client profile', RESHAPED,
        waas='App | Client Evaluation', source=_SPEC, confidence=UNVERIFIED),
-    _c('session-tracking', 'Session tracking', RESHAPED,
+    _c('session-tracking', 'Session tracking', RESHAPED, gate='status',
        waas='App | Suspicious IPs, Locked Out Client IPs/FPs', source=_SPEC),
     _c('session-identifiers', 'Session identifiers', RESHAPED,
        waas='App | Cookie Security', source=_SPEC, confidence=UNVERIFIED),
@@ -361,7 +396,7 @@ _ENTRIES = (
        source=_APPLIANCE,
        note='WaaS and this portal each have their own reporting; appliance '
             'report definitions do not transfer.'),
-    _c('gdpr-compliance', 'GDPR log masking', NO_EQUIVALENT,
+    _c('gdpr-compliance', 'GDPR log masking', NO_EQUIVALENT, gate='log-pr-encryption-enable',
        source=_SPEC_ABSENT, confidence=UNVERIFIED,
        note='No log-masking surface found in the v4 spec. Worth confirming '
             'against a live account if the customer relies on it.'),

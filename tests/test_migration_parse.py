@@ -157,6 +157,81 @@ class TestInventory:
         assert inv['types'][0]['sample']['name'] == 'first'
 
 
+class TestFieldValueDistribution:
+    """Whether a per-service feature is *on*, not merely present.
+
+    The appliance writes one `ftp-security` object per service whether or not
+    FTP security is used, so counting objects reports a feature as configured
+    on 80 services when nobody has enabled it. One example value cannot tell
+    the two apart; the distribution can.
+    """
+
+    def test_records_how_many_objects_hold_each_value(self):
+        inv = parse_export(export([
+            entry('ftp-security', {'attack-prevention-status': 'No'}),
+            entry('ftp-security', {'attack-prevention-status': 'No'}),
+            entry('ftp-security', {'attack-prevention-status': 'Yes'}),
+        ]))
+        fields = {f['name']: f for f in inv['types'][0]['fields']}
+        assert fields['attack-prevention-status']['values'] == {'No': 2, 'Yes': 1}
+
+    def test_high_cardinality_fields_record_no_distribution(self):
+        """A per-object value is not a distribution, and would bloat the file."""
+        inv = parse_export(export([
+            entry('url-profiles', {'url': f'/page-{i}'}) for i in range(40)
+        ]))
+        fields = {f['name']: f for f in inv['types'][0]['fields']}
+        assert fields['url']['values'] is None
+
+    def test_non_string_values_are_not_counted(self):
+        inv = parse_export(export([entry('svc', {'servers': [{'ip': '1'}]})]))
+        fields = {f['name']: f for f in inv['types'][0]['fields']}
+        assert fields['servers']['values'] is None
+
+    def test_long_values_are_not_transcribed(self):
+        """A setting is short. A PEM blob in the tally is a copy of the file."""
+        inv = parse_export(export([
+            entry('certificates', {'content': 'MIIEtjCCA56gAw' * 40})
+            for _ in range(3)]))
+        fields = {f['name']: f for f in inv['types'][0]['fields']}
+        assert fields['content']['values'] is None
+
+    def test_one_long_value_invalidates_the_whole_tally(self):
+        """A tally missing an object reads as complete and would be acted on."""
+        inv = parse_export(export([
+            entry('svc', {'status': 'Off'}),
+            entry('svc', {'status': 'x' * 400}),
+        ]))
+        fields = {f['name']: f for f in inv['types'][0]['fields']}
+        assert fields['status']['values'] is None
+
+    def test_a_non_string_occurrence_invalidates_the_tally(self):
+        """A tally must account for every object holding the field, or none."""
+        inv = parse_export(export([
+            entry('svc', {'status': 'Off'}),
+            entry('svc', {'status': ['Off']}),
+        ]))
+        fields = {f['name']: f for f in inv['types'][0]['fields']}
+        assert fields['status']['values'] is None
+
+    def test_a_tally_accounts_for_every_object_that_has_the_field(self):
+        inv = parse_export(export([
+            entry('svc', {'status': 'Off'}),
+            entry('svc', {'status': 'On'}),
+            entry('svc', {'other': 'x'}),
+        ]))
+        fields = {f['name']: f for f in inv['types'][0]['fields']}
+        assert sum(fields['status']['values'].values()) == fields['status']['present']
+
+    def test_missing_objects_do_not_inflate_a_value(self):
+        inv = parse_export(export([
+            entry('svc', {'status': 'On'}),
+            entry('svc', {}),
+        ]))
+        fields = {f['name']: f for f in inv['types'][0]['fields']}
+        assert fields['status']['values'] == {'On': 1}
+
+
 class TestTypePathSplit:
     """`type` is a REST v3 path, not a bare type.
 

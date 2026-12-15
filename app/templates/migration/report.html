@@ -401,7 +401,7 @@
     <table class="table table-hover mb-0 align-middle">
         <thead><tr>
             <th>{{ _('Appliance feature') }}</th>
-            <th class="text-end">{{ _('Objects') }}</th>
+            <th class="text-end">{{ _('In use') }}</th>
             <th class="text-end">{{ _('Edited') }}</th>
             <th>{{ _('In WaaS') }}</th>
         </tr></thead>
@@ -419,7 +419,15 @@
                     <span class="badge bg-light text-dark border mt-1">{{ _('native importer does not carry this') }}</span>
                     {% endif %}
                 </td>
-                <td class="text-end">{{ f.count }}</td>
+                <td class="text-end">
+                    {{ f.count }}
+                    {% if f.enabled_source and f.count != f.total_count %}
+                    <div class="text-muted" style="font-size:.75rem;"
+                         title="{{ _('read from %(gate)s', gate=f.gate) }}">{{ _('of %(n)d objects', n=f.total_count) }}</div>
+                    {% elif f.gate and not f.enabled_source %}
+                    <div class="text-warning" style="font-size:.75rem;">{{ _('objects, not uses') }}</div>
+                    {% endif %}
+                </td>
                 <td class="text-end">
                     {% if f.edited %}{{ f.edited }}{% else %}<span class="text-muted">—</span>{% endif %}
                 </td>
@@ -436,10 +444,34 @@
 {% endif %}
 {% endfor %}
 
-{% if result.learned or result.not_applicable %}
+{% if result.learned or result.not_applicable or result.not_enabled %}
 <div class="card mb-4">
     <div class="card-header"><i class="bi bi-dash-circle"></i> {{ _('Deliberately not counted') }}</div>
     <div class="card-body">
+        {% if result.not_enabled %}
+        <p class="small mb-1"><strong>{{ _('Present but switched off') }}</strong> —
+            {{ _('the appliance writes one of these per service whether or not the feature is used. Each was read and is off on every object, so none is counted as a gap.') }}</p>
+        <table class="table table-sm small mb-3">
+            <thead><tr>
+                <th>{{ _('Feature') }}</th><th class="text-end">{{ _('Objects') }}</th>
+                <th>{{ _('Field read') }}</th><th>{{ _('Evidence') }}</th>
+            </tr></thead>
+            <tbody>
+            {% for f in result.not_enabled %}
+            <tr>
+                <td>{{ f.label }} <code class="text-muted">{{ f.type }}</code></td>
+                <td class="text-end">{{ f.total_count }}</td>
+                <td><code>{{ f.gate }}</code></td>
+                <td class="text-muted">
+                    {%- if f.enabled_source == 'values' %}{{ _('every object read') }}
+                    {%- elif f.enabled_source == 'structural' %}{{ _('retained payloads') }}
+                    {%- else %}—{% endif %}
+                </td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        {% endif %}
         {% if result.learned %}
         <p class="small mb-1"><strong>{{ _('Relearned by WaaS') }}</strong> —
             {{ _('adaptive profiling output. WaaS builds its own by watching traffic.') }}</p>

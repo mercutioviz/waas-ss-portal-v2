@@ -337,6 +337,46 @@ class TestAssessmentRendering:
         assert 'No WaaS equivalent' in body or 'Blockers' in body
         assert a.result['headline']['blockers'] >= 1
 
+    def test_a_switched_off_feature_renders_as_checked_not_as_a_blocker(
+            self, logged_in_client):
+        """The page has to show the negative result, or it reads as unexamined."""
+        export = json.loads(json.dumps(self.EXPORT_WITH_BLOCKER))
+        export['config'].append(
+            {'type': 'ftp-security', 'operation': 'EDIT',
+             'payload': {'attack-prevention-status': 'No'}})
+        logged_in_client.post(
+            '/migration/upload',
+            data=upload_bytes(json.dumps(export).encode()),
+            content_type='multipart/form-data')
+        a = MigrationAssessment.query.one()
+        body = logged_in_client.get(f'/migration/{a.id}/report').data.decode()
+
+        assert 'Present but switched off' in body
+        assert 'attack-prevention-status' in body
+        assert 'FTP service security' not in [
+            f['label'] for s in a.result['sections']
+            if s['key'] == 'blockers' for f in s['findings']]
+
+    def test_report_separates_uses_from_objects(self, logged_in_client):
+        """A gap on 1 of 80 services is not a gap on 80 services."""
+        export = json.loads(json.dumps(self.EXPORT_WITH_BLOCKER))
+        export['config'] += [
+            {'type': 'ftp-security', 'operation': 'EDIT',
+             'payload': {'attack-prevention-status': v}}
+            for v in ('Yes', 'No', 'No')]
+        logged_in_client.post(
+            '/migration/upload',
+            data=upload_bytes(json.dumps(export).encode()),
+            content_type='multipart/form-data')
+        a = MigrationAssessment.query.one()
+        body = logged_in_client.get(f'/migration/{a.id}/report').data.decode()
+
+        finding = next(f for s in a.result['sections']
+                       if s['key'] == 'blockers' for f in s['findings']
+                       if f['type'] == 'ftp-security')
+        assert (finding['count'], finding['total_count']) == (1, 3)
+        assert 'of 3 objects' in body
+
     def test_report_shows_the_application_range(self, logged_in_client):
         a = self._upload(logged_in_client)
         resp = logged_in_client.get(f'/migration/{a.id}/report')

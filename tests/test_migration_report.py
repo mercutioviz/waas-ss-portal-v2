@@ -252,6 +252,144 @@ def auth_entry():
             'payload': {'authentication-service': 'internal'}}
 
 
+def ftp_entry(enabled='No'):
+    return {'type': 'ftp-security', 'operation': 'EDIT',
+            'payload': {'attack-prevention-status': enabled,
+                        'allowed-verb-status': 'Yes'}}
+
+
+def forget_value_distributions(inventory):
+    """An inventory as parsed before field value tallies existed.
+
+    Inventories saved by earlier versions are replayed through `rebuild`
+    rather than re-parsed — the uploaded file is never stored — so gating has
+    to work from the retained structural payloads alone for those.
+    """
+    for type_info in inventory['types']:
+        for field in type_info['fields']:
+            field['values'] = None
+    return inventory
+
+
+class TestEnablement:
+    """Present on every service is not the same as in use on any of them.
+
+    The appliance writes one `ftp-security` / `authentication` /
+    `ocsp-stapling` object per service whether or not the feature is on. A
+    report that counts objects called FTP security a blocker on 80 services of
+    a real 12.0 export where `attack-prevention-status` read `No` on all 80.
+    """
+
+    def test_a_feature_off_everywhere_is_not_a_blocker(self):
+        inv = inventory_from([ftp_entry('No') for _ in range(3)])
+        r = build_report(inv, now=NOW)
+        blockers = next(s for s in r['sections'] if s['key'] == 'blockers')
+        assert [f['label'] for f in blockers['findings']] == []
+        assert r['headline']['blockers'] == 0
+
+    def test_a_feature_off_everywhere_is_still_reported_as_checked(self):
+        inv = inventory_from([ftp_entry('No') for _ in range(3)])
+        r = build_report(inv, now=NOW)
+        off = {f['type']: f for f in r['not_enabled']}
+        assert off['ftp-security']['total_count'] == 3
+        assert off['ftp-security']['label'] == 'FTP service security'
+
+    def test_count_is_the_number_of_objects_that_enable_it(self):
+        inv = inventory_from([ftp_entry('No'), ftp_entry('No'),
+                              ftp_entry('Yes')])
+        r = build_report(inv, now=NOW)
+        blockers = next(s for s in r['sections'] if s['key'] == 'blockers')
+        finding = blockers['findings'][0]
+        assert finding['count'] == 1
+        assert finding['total_count'] == 3
+        assert finding['enabled_source'] == 'values'
+
+    def test_enablement_resolves_from_structural_payloads_when_tallies_are_absent(self):
+        inv = forget_value_distributions(
+            inventory_from([ftp_entry('No'), ftp_entry('Yes')]))
+        r = build_report(inv, now=NOW)
+        blockers = next(s for s in r['sections'] if s['key'] == 'blockers')
+        finding = blockers['findings'][0]
+        assert finding['count'] == 1
+        assert finding['enabled_source'] == 'structural'
+
+    def test_an_unreadable_gate_leaves_the_object_count_alone(self):
+        """No tally, no retained payloads — say so rather than guess."""
+        inv = forget_value_distributions(inventory_from([
+            {'type': 'ocsp-stapling', 'operation': 'EDIT',
+             'payload': {'ocsp-stapling': 'No'}} for _ in range(4)]))
+        r = build_report(inv, now=NOW)
+        blockers = next(s for s in r['sections'] if s['key'] == 'blockers')
+        finding = next(f for f in blockers['findings']
+                       if f['type'] == 'ocsp-stapling')
+        assert finding['count'] == 4
+        assert finding['enabled_source'] is None
+
+    def test_an_unrecognised_gate_value_counts_as_enabled(self):
+        """Over-reporting a gap is recoverable; hiding one is not."""
+        inv = inventory_from([ftp_entry('Monitor')])
+        r = build_report(inv, now=NOW)
+        blockers = next(s for s in r['sections'] if s['key'] == 'blockers')
+        assert blockers['findings'][0]['count'] == 1
+
+    def test_a_missing_gate_field_counts_as_enabled(self):
+        inv = inventory_from([auth_entry(), auth_entry()])
+        r = build_report(inv, now=NOW)
+        blockers = next(s for s in r['sections'] if s['key'] == 'blockers')
+        assert blockers['findings'][0]['count'] == 2
+
+    def test_an_ungated_type_keeps_its_object_count(self):
+        inv = inventory_from([
+            {'type': 'security-policies', 'operation': 'EDIT',
+             'payload': {'name': f'policy-{i}'}} for i in range(5)])
+        r = build_report(inv, now=NOW)
+        decisions = next(s for s in r['sections'] if s['key'] == 'decisions')
+        finding = next(f for f in decisions['findings']
+                       if f['type'] == 'security-policies')
+        assert finding['count'] == 5
+        assert finding['enabled_source'] is None
+
+    def test_a_disabled_feature_never_leads_the_headline(self):
+        inv = inventory_from([service('web', '10.0.0.1', '443')] +
+                             [ftp_entry('No') for _ in range(9)])
+        r = build_report(inv, now=NOW)
+        assert 'FTP' not in (r['headline']['lead'] or '')
+
+    def test_an_unreadable_gate_is_named_as_a_limitation(self):
+        inv = forget_value_distributions(inventory_from([
+            {'type': 'ocsp-stapling', 'operation': 'EDIT',
+             'payload': {'ocsp-stapling': 'No'}}]))
+        r = build_report(inv, now=NOW)
+        limit = next(l for l in r['limitations'] if 'switched on' in l)
+        assert 'OCSP stapling' in limit
+        assert 're-upload' in limit.lower()
+
+    def test_no_such_limitation_when_every_gate_was_read(self):
+        inv = inventory_from([ftp_entry('Yes')])
+        r = build_report(inv, now=NOW)
+        assert not [l for l in r['limitations'] if 'switched on' in l]
+
+    def test_the_lead_does_not_claim_a_feature_is_configured_when_unread(self):
+        """`is configured on 98 objects` is the sentence everyone quotes."""
+        inv = forget_value_distributions(inventory_from(
+            [{'type': 'ocsp-stapling', 'operation': 'EDIT',
+              'payload': {'ocsp-stapling': 'No'}} for _ in range(98)]))
+        lead = build_report(inv, now=NOW)['headline']['lead']
+        assert 'OCSP stapling is present on 98 objects' in lead
+        assert 'configured' not in lead
+
+    def test_the_lead_still_says_configured_when_the_gate_was_read(self):
+        inv = inventory_from([ftp_entry('Yes'), ftp_entry('Yes')])
+        lead = build_report(inv, now=NOW)['headline']['lead']
+        assert 'is configured on 2 objects' in lead
+
+    def test_a_disabled_feature_is_not_a_native_import_gap(self):
+        inv = inventory_from([ftp_entry('No')])
+        r = build_report(inv, now=NOW)
+        assert 'FTP service security' not in [
+            f['label'] for f in r['native_import_gaps']]
+
+
 class TestReport:
     def test_authentication_leads_the_headline(self):
         inv = inventory_from([service('web', '10.0.0.1', '443'),

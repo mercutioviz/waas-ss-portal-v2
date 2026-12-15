@@ -24,8 +24,9 @@ from __future__ import annotations
 
 from app.migration.capability import (CARRIED, LEARNED, NO_EQUIVALENT,
                                       NOT_APPLICABLE, RESHAPED,
-                                      UNVERIFIED, VERDICT_LABELS, lookup,
-                                      unmapped_types)
+                                      UNVERIFIED, VERDICT_LABELS, gate_is_on,
+                                      lookup, unmapped_types)
+from app.migration.fields import field as payload_field, normalise_key
 from app.migration.licensing import build_licensing
 from app.migration.reachability import build_reachability
 from app.migration.sizing import build_sizing
@@ -58,7 +59,73 @@ BUCKET_BLURBS = {
 }
 
 
-def _finding(cap, type_info):
+#: Where an enabled-count came from, worst evidence last. `values` is the
+#: field tally every parse records; `structural` is the retained payloads,
+#: which is all an inventory saved before tallies existed can offer on replay.
+SOURCE_VALUES = 'values'
+SOURCE_STRUCTURAL = 'structural'
+
+
+def _enabled_from_values(cap, type_info):
+    """Enabled-count from the parsed field tally, or None if not recorded."""
+    wanted = normalise_key(cap.gate)
+    for field_info in type_info.get('fields', []):
+        if normalise_key(field_info.get('name')) != wanted:
+            continue
+        values = field_info.get('values')
+        if values is None:
+            return None
+        on = sum(n for value, n in values.items() if gate_is_on(value))
+        # An object that does not state the field at all has not said the
+        # feature is off, so it counts towards the gap. Same asymmetry as
+        # `gate_is_on`.
+        silent = type_info.get('count', 0) - field_info.get('present', 0)
+        return on + max(0, silent)
+    return None
+
+
+#: Distinguishes "the gate says empty" from "there is no gate field here".
+_ABSENT = object()
+
+
+def _enabled_from_structural(cap, structural):
+    """Enabled-count from retained payloads, or None if the type has none."""
+    objects = structural.get(cap.appliance_type)
+    if not objects:
+        return None
+    enabled = 0
+    for obj in objects:
+        value = payload_field(obj.get('payload', {}), cap.gate,
+                              default=_ABSENT)
+        # A payload that never mentions the gate has not said the feature is
+        # off — the same asymmetry `gate_is_on` applies to a value it does not
+        # recognise, applied to a field that is not there at all.
+        if value is _ABSENT or gate_is_on(value):
+            enabled += 1
+    return enabled
+
+
+def _enabled(cap, type_info, structural):
+    """How many objects of this type actually switch the feature on.
+
+    Returns `(count, source)`, both None when the export records a gate this
+    inventory cannot read — on replay of an inventory saved before field
+    tallies existed, for a type whose payloads were never retained. The
+    caller then falls back to the object count and says where that came from,
+    rather than reporting a confident zero it has no basis for.
+    """
+    if not cap.gate:
+        return None, None
+    count = _enabled_from_values(cap, type_info)
+    if count is not None:
+        return count, SOURCE_VALUES
+    count = _enabled_from_structural(cap, structural)
+    if count is not None:
+        return count, SOURCE_STRUCTURAL
+    return None, None
+
+
+def _finding(cap, type_info, enabled=None, enabled_source=None):
     """One capability verdict plus the evidence from this export."""
     edits = type_info.get('operations', {}).get('EDIT', 0)
     return {
@@ -72,8 +139,14 @@ def _finding(cap, type_info):
         'confidence': cap.confidence,
         'unverified': cap.confidence == UNVERIFIED,
         'native_import': cap.native_import,
-        'count': type_info.get('configured', type_info.get('count', 0)),
+        # The number the report ranks and leads on: objects that actually
+        # switch the feature on where the export says, the configured object
+        # count where it does not.
+        'count': (enabled if enabled is not None
+                  else type_info.get('configured', type_info.get('count', 0))),
         'total_count': type_info.get('count', 0),
+        'gate': cap.gate,
+        'enabled_source': enabled_source,
         'names': type_info.get('names', [])[:8],
         'name_count': type_info.get('name_count', 0),
         'edited': edits,
@@ -81,9 +154,17 @@ def _finding(cap, type_info):
 
 
 def build_findings(inventory):
-    """Capability findings for the types actually present, worst first."""
+    """Capability findings for the types actually present, worst first.
+
+    A gated type the export says is switched off everywhere is not a finding.
+    It is still *reported* — in `not_enabled` — because "we looked and it is
+    off" and "we did not look" are different answers, and the second is what
+    silence reads as.
+    """
     buckets = {BUCKET_BLOCKER: [], BUCKET_DECISION: [], BUCKET_ROUTINE: []}
     quiet = {NOT_APPLICABLE: [], LEARNED: []}
+    not_enabled = []
+    structural = inventory.get('structural') or {}
 
     for type_info in inventory.get('types', []):
         name = type_info['type']
@@ -97,15 +178,22 @@ def build_findings(inventory):
             })
             continue
         bucket = BUCKET_OF.get(cap.verdict)
-        if bucket:
-            buckets[bucket].append(_finding(cap, type_info))
+        if not bucket:
+            continue
+        enabled, source = _enabled(cap, type_info, structural)
+        finding = _finding(cap, type_info, enabled, source)
+        if enabled == 0:
+            not_enabled.append(finding)
+        else:
+            buckets[bucket].append(finding)
 
     for items in buckets.values():
         # Most objects first within a bucket: a gap configured on five
         # services outranks one configured on a single object.
         items.sort(key=lambda f: (-f['count'], f['label']))
+    not_enabled.sort(key=lambda f: (-f['total_count'], f['label']))
 
-    return buckets, quiet
+    return buckets, quiet, not_enabled
 
 
 def _headline(buckets, sizing, tls_result, reach, lic):
@@ -122,7 +210,12 @@ def _headline(buckets, sizing, tls_result, reach, lic):
 
     if blockers:
         top = blockers[0]
-        lead = (f"{top['label']} is configured on {top['count']} "
+        # "is configured on 98 objects" is the sentence that gets quoted into
+        # a proposal. Only say it where the export was actually read on the
+        # point; otherwise say what is true — the objects are there.
+        unread = top['gate'] and top['enabled_source'] is None
+        verb = 'is present on' if unread else 'is configured on'
+        lead = (f"{top['label']} {verb} {top['count']} "
                 f"object{'s' if top['count'] != 1 else ''} and has no WaaS "
                 f"equivalent.")
     elif reach['unreachable']:
@@ -167,6 +260,22 @@ def build_limitations(inventory, sizing, buckets):
             f'{"…" if len(unmapped) > 8 else ""}. This is a gap in the '
             f'analyzer, not in the appliance configuration.')
 
+    # A gated type whose gate could not be read is counted by objects, which
+    # is the behaviour this whole mechanism exists to correct. Say so: the
+    # alternative is a number that looks like the corrected one and is not.
+    ungated = sorted({f['label'] for items in buckets.values() for f in items
+                      if f['gate'] and f['enabled_source'] is None})
+    if ungated:
+        limits.append(
+            f'{len(ungated)} finding(s) are counted by object rather than by '
+            f'whether the feature is switched on, because this inventory does '
+            f'not record the field that says: {", ".join(ungated[:5])}'
+            f'{"…" if len(ungated) > 5 else ""}. The appliance writes these '
+            f'once per service whether used or not, so treat the counts as an '
+            f'upper bound. An inventory saved before per-field values were '
+            f'recorded is the usual cause — re-upload the export to resolve '
+            f'it.')
+
     unverified = [f['label'] for items in buckets.values()
                   for f in items if f['unverified']]
     if unverified:
@@ -196,7 +305,7 @@ def build_report(inventory, now=None):
     tls_result = build_tls(inventory, sizing, now=now)
     reach = build_reachability(inventory, sizing)
     lic = build_licensing(inventory, sizing)
-    buckets, quiet = build_findings(inventory)
+    buckets, quiet, not_enabled = build_findings(inventory)
 
     return {
         'headline': _headline(buckets, sizing, tls_result, reach, lic),
@@ -211,6 +320,8 @@ def build_report(inventory, now=None):
         'tls': tls_result,
         'not_applicable': quiet[NOT_APPLICABLE],
         'learned': quiet[LEARNED],
+        # Configured-looking but switched off on every object that has it.
+        'not_enabled': not_enabled,
         'native_import_gaps': [
             f for items in (buckets[BUCKET_BLOCKER], buckets[BUCKET_DECISION])
             for f in items if not f['native_import']

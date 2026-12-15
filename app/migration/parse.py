@@ -102,6 +102,20 @@ STRUCTURAL_TYPES = frozenset((
 #: cannot turn the inventory into a copy of itself.
 MAX_STRUCTURAL_OBJECTS = 500
 
+#: Cap on distinct values recorded per string field. A field with more values
+#: than this is per-object data (a URL, a name) rather than a setting, and
+#: transcribing it would turn the inventory into a copy of the file. Past the
+#: cap the distribution is dropped entirely rather than truncated: a partial
+#: tally reads like a complete one and would be acted on as if it were.
+#:
+#: Why this exists at all: the appliance writes one `ftp-security`,
+#: `authentication` and `ocsp-stapling` object **per service**, enabled or
+#: not, so the object count says nothing about whether a feature is in use.
+#: The on/off field is what distinguishes them, and one `example` value cannot
+#: — a 12.0 export reads `attack-prevention-status: "No"` on all 80 services
+#: while the report called FTP security a blocker on 80 objects.
+MAX_FIELD_VALUES = 12
+
 
 class MigrationParseError(Exception):
     """The uploaded file could not be read as an appliance config export.
@@ -350,12 +364,35 @@ class _TypeAccumulator:
 
         for name, value in payload.items():
             field = self.fields.setdefault(
-                name, {'present': 0, 'kinds': set(), 'example': None})
+                name, {'present': 0, 'kinds': set(), 'example': None,
+                       'values': {}, 'values_capped': False})
             field['present'] += 1
             field['kinds'].add(_kind(value))
             # Keep the first non-empty example; an empty string teaches nothing.
             if field['example'] in (None, '') and value not in (None, '', [], {}):
                 field['example'] = _example(value)
+
+            # Tally string values so a reader can tell "present on 80 services"
+            # from "enabled on 80 services". Strings only: a gate field is
+            # always one ("Yes"/"No", "On"/"Off", "Enable"/"Disable"), and
+            # restricting it keeps every key JSON-safe.
+            # The tally's one invariant: it accounts for **every** object
+            # holding the field, or it is dropped. A tally that silently
+            # skipped some objects reads exactly like a complete one, and a
+            # reader deciding "is this feature off everywhere" would act on
+            # it. So anything untallyable — a non-string, a value longer than
+            # a setting (a PEM blob, a response page), or more distinct values
+            # than a setting has — gives up on the field for good.
+            if not field['values_capped']:
+                values = field['values']
+                if (not isinstance(value, str)
+                        or len(value) > EXAMPLE_MAX_CHARS
+                        or (value not in values
+                            and len(values) >= MAX_FIELD_VALUES)):
+                    field['values_capped'] = True
+                    field['values'] = {}
+                else:
+                    values[value] = values.get(value, 0) + 1
 
             if _is_object_list(value):
                 child_keys = self.nested.setdefault(name, set())
@@ -370,6 +407,10 @@ class _TypeAccumulator:
                 'always': f['present'] == self.count,
                 'kinds': sorted(f['kinds']),
                 'example': f['example'],
+                # None, not {}, when there is no usable distribution: an empty
+                # dict would read as "no object sets this field".
+                'values': (None if f['values_capped'] or not f['values']
+                           else dict(f['values'])),
             }
             for name, f in sorted(self.fields.items())
         ]
