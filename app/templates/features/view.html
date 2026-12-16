@@ -145,7 +145,7 @@
                 </div>
                 <div class="col-12 col-md-4">
                     <label for="applyApp" class="form-label">{{ _('Application') }}</label>
-                    <select class="form-select" id="applyApp" name="app_id" required disabled>
+                    <select class="form-select" id="applyApp" name="app_id" required disabled data-filter-select>
                         <option value="">{{ _('Select account first...') }}</option>
                     </select>
                 </div>
@@ -175,14 +175,22 @@
 
     if (!accountSelect) return;
 
+    // The picker is filterable (filter-select.js); its options are replaced
+    // whenever the account changes, so the widget has to be told to catch up.
+    function syncPicker(select) {
+        if (window.waasFilterSelect) { window.waasFilterSelect.refresh(select); }
+    }
+
     accountSelect.addEventListener('change', function() {
         const accountId = this.value;
         appSelect.innerHTML = '<option value="">{{ _('Loading...') }}</option>';
         appSelect.disabled = true;
         applyBtn.disabled = true;
+        syncPicker(appSelect);
 
         if (!accountId) {
             appSelect.innerHTML = '<option value="">{{ _('Select account first...') }}</option>';
+            syncPicker(appSelect);
             return;
         }
 
@@ -197,9 +205,11 @@
                     appSelect.appendChild(opt);
                 });
                 appSelect.disabled = false;
+                syncPicker(appSelect);
             })
             .catch(() => {
                 appSelect.innerHTML = '<option value="">{{ _('Failed to load apps') }}</option>';
+                syncPicker(appSelect);
             });
     });
 

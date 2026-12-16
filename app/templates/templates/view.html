@@ -134,7 +134,7 @@
                 </div>
                 <div class="col-12 col-md-4">
                     <label for="applyApp" class="form-label">{{ _('Application') }}</label>
-                    <select class="form-select" id="applyApp" name="app_id" required disabled>
+                    <select class="form-select" id="applyApp" name="app_id" required disabled data-filter-select>
                         <option value="">{{ _('Select account first...') }}</option>
                     </select>
                 </div>
@@ -181,7 +181,7 @@
             </div>
             <div class="col-12 col-md-5">
                 <label for="compareApp" class="form-label">{{ _('Application') }}</label>
-                <select class="form-select" id="compareApp" disabled>
+                <select class="form-select" id="compareApp" disabled data-filter-select>
                     <option value="">{{ _('Select account first...') }}</option>
                 </select>
             </div>
@@ -245,6 +245,13 @@ window.TEMPLATE_CONFIG = {{ template.config_dict|tojson }};
     const compareAppSelect = document.getElementById('compareApp');
     const compareBtn = document.getElementById('compareBtn');
 
+    // Both application pickers are filterable (filter-select.js). Their
+    // options are replaced whenever the account changes, so the widget has to
+    // be told to catch up — otherwise it keeps showing the old account's apps.
+    function syncPicker(select) {
+        if (window.waasFilterSelect) { window.waasFilterSelect.refresh(select); }
+    }
+
     if (compareAccountSelect) {
         compareAccountSelect.addEventListener('change', function() {
             const accountId = this.value;
@@ -252,9 +259,11 @@ window.TEMPLATE_CONFIG = {{ template.config_dict|tojson }};
             compareAppSelect.disabled = true;
             compareBtn.classList.add('disabled');
             compareBtn.setAttribute('aria-disabled', 'true');
+            syncPicker(compareAppSelect);
 
             if (!accountId) {
                 compareAppSelect.innerHTML = '<option value="">{{ _('Select account first...') }}</option>';
+                syncPicker(compareAppSelect);
                 return;
             }
 
@@ -269,9 +278,11 @@ window.TEMPLATE_CONFIG = {{ template.config_dict|tojson }};
                         compareAppSelect.appendChild(opt);
                     });
                     compareAppSelect.disabled = false;
+                    syncPicker(compareAppSelect);
                 })
                 .catch(() => {
                     compareAppSelect.innerHTML = '<option value="">{{ _('Failed to load apps') }}</option>';
+                    syncPicker(compareAppSelect);
                 });
         });
 
@@ -299,9 +310,11 @@ window.TEMPLATE_CONFIG = {{ template.config_dict|tojson }};
         appSelect.disabled = true;
         applyBtn.disabled = true;
         if (previewBtn) previewBtn.disabled = true;
+        syncPicker(appSelect);
 
         if (!accountId) {
             appSelect.innerHTML = '<option value="">{{ _('Select account first...') }}</option>';
+            syncPicker(appSelect);
             return;
         }
 
@@ -316,9 +329,11 @@ window.TEMPLATE_CONFIG = {{ template.config_dict|tojson }};
                     appSelect.appendChild(opt);
                 });
                 appSelect.disabled = false;
+                syncPicker(appSelect);
             })
             .catch(() => {
                 appSelect.innerHTML = '<option value="">{{ _('Failed to load apps') }}</option>';
+                syncPicker(appSelect);
             });
     });
 
