@@ -178,5 +178,127 @@ test('enhance ignores anything that is not a select', () => {
   assert.strictEqual(ctx.sandbox.waasFilterSelect.enhance(new Element('div')), null);
 });
 
+console.log('\nfilter-select: open, close and keyboard control\n');
+
+const isOpen = ctx => !ctx.panel.classList.contains('d-none');
+const key = (el, k) => el.dispatch('keydown', { key: k });
+const activeRow = ctx => ctx.rows().find(r => r.classList.contains('active'));
+
+test('clicking the toggle opens the panel and focuses the search box', () => {
+  const ctx = setup();
+  ctx.toggle.dispatch('click');
+
+  assert.ok(isOpen(ctx));
+  assert.strictEqual(ctx.toggle.getAttribute('aria-expanded'), 'true');
+  assert.ok(ctx.search.focused > 0, 'the search box should take focus');
+});
+
+test('clicking the toggle again closes the panel', () => {
+  const ctx = setup();
+  ctx.toggle.dispatch('click');
+  assert.ok(isOpen(ctx), 'precondition: the first click opens it');
+
+  ctx.toggle.dispatch('click');
+  assert.ok(!isOpen(ctx));
+  assert.strictEqual(ctx.toggle.getAttribute('aria-expanded'), 'false');
+});
+
+test('ArrowDown on the closed toggle opens it', () => {
+  const ctx = setup();
+  key(ctx.toggle, 'ArrowDown');
+  assert.ok(isOpen(ctx));
+});
+
+test('ArrowDown and ArrowUp move the active row over visible options only', () => {
+  const ctx = setup();
+  ctx.toggle.dispatch('click');
+  type(ctx, 'a.example');          // Alpha.example.com and zeta.example.com
+  assert.deepStrictEqual(ctx.visible().map(r => r.textContent),
+    ['Alpha.example.com', 'zeta.example.com']);
+  assert.strictEqual(activeRow(ctx).textContent, 'Alpha.example.com');
+
+  key(ctx.search, 'ArrowDown');
+  assert.strictEqual(activeRow(ctx).textContent, 'zeta.example.com');
+  assert.strictEqual(activeRow(ctx).getAttribute('aria-selected'), 'true');
+
+  key(ctx.search, 'ArrowDown');
+  assert.strictEqual(activeRow(ctx).textContent, 'zeta.example.com',
+    'the last visible row is the end of the list, not a wrap-around');
+
+  key(ctx.search, 'ArrowUp');
+  assert.strictEqual(activeRow(ctx).textContent, 'Alpha.example.com');
+});
+
+test('Enter chooses the active row', () => {
+  const ctx = setup();
+  ctx.toggle.dispatch('click');
+  type(ctx, 'mid');
+  key(ctx.search, 'Enter');
+
+  assert.strictEqual(ctx.select.value, 'mid.example.com');
+  assert.strictEqual(ctx.toggle.textContent, 'mid.example.com');
+  assert.ok(!isOpen(ctx), 'choosing closes the panel');
+});
+
+test('Escape closes without changing the value and refocuses the toggle', () => {
+  const ctx = setup({ value: 'mid.example.com' });
+  ctx.toggle.dispatch('click');
+  type(ctx, 'zeta');
+  key(ctx.search, 'Escape');
+
+  assert.ok(!isOpen(ctx));
+  assert.strictEqual(ctx.select.value, 'mid.example.com');
+  assert.ok(ctx.toggle.focused > 0, 'focus returns to the toggle');
+});
+
+test('a click outside closes the panel', () => {
+  const ctx = setup();
+  ctx.toggle.dispatch('click');
+
+  ctx.doc.dispatch('click', { target: ctx.search });
+  assert.ok(isOpen(ctx), 'a click inside the widget leaves it open');
+
+  ctx.doc.dispatch('click', { target: new Element('div') });
+  assert.ok(!isOpen(ctx));
+});
+
+test('reopening clears the previous query and shows every option', () => {
+  const ctx = setup();
+  ctx.toggle.dispatch('click');
+  type(ctx, 'mid');
+  key(ctx.search, 'Escape');
+  ctx.toggle.dispatch('click');
+
+  assert.strictEqual(ctx.search.value, '');
+  assert.strictEqual(ctx.visible().length, 3);
+  assert.strictEqual(ctx.count.textContent, '');
+});
+
+test('reopening starts on the currently selected row', () => {
+  const ctx = setup({ value: 'zeta.example.com' });
+  ctx.toggle.dispatch('click');
+  assert.strictEqual(activeRow(ctx).textContent, 'zeta.example.com');
+});
+
+test('with no options the panel shows the empty message and nothing throws', () => {
+  const ctx = setup({ options: [['', 'Select an application...']] });
+  ctx.toggle.dispatch('click');
+
+  const empty = ctx.wrapper.querySelector('.filter-select-empty');
+  assert.ok(empty && !empty.classList.contains('d-none'));
+  assert.strictEqual(ctx.rows().length, 0);
+});
+
+test('a query matching nothing shows the empty message', () => {
+  const ctx = setup();
+  ctx.toggle.dispatch('click');
+  const empty = ctx.wrapper.querySelector('.filter-select-empty');
+  assert.ok(empty.classList.contains('d-none'), 'hidden while matches remain');
+
+  type(ctx, 'nothing-matches-this');
+  assert.ok(!empty.classList.contains('d-none'));
+  assert.strictEqual(ctx.count.textContent, 'Showing 0 of 3');
+});
+
 console.log(`\n${passed} passed, ${failed} failed\n`);
 process.exit(failed ? 1 : 0);

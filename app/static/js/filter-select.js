@@ -68,6 +68,22 @@
         return row;
     }
 
+    function visibleRows(state) {
+        return state.list.querySelectorAll('.filter-select-option')
+            .filter(function (row) { return !row.classList.contains('d-none'); });
+    }
+
+    function setActive(state, row) {
+        state.list.querySelectorAll('.filter-select-option').forEach(function (other) {
+            other.classList.remove('active');
+            other.removeAttribute('aria-selected');
+        });
+        if (!row) { return; }
+        row.classList.add('active');
+        row.setAttribute('aria-selected', 'true');
+        row.scrollIntoView({ block: 'nearest' });
+    }
+
     function applyFilter(state) {
         var query = (state.search.value || '').toLowerCase().trim();
         var rows = state.list.querySelectorAll('.filter-select-option');
@@ -80,11 +96,48 @@
         state.count.textContent = query
             ? t('showing_x_of_y').replace('%(visible)s', visible).replace('%(total)s', rows.length)
             : '';
+        state.empty.classList[visible ? 'add' : 'remove']('d-none');
+        setActive(state, visibleRows(state)[0]);
+    }
+
+    function move(state, delta) {
+        var rows = visibleRows(state);
+        if (!rows.length) { return; }
+        var at = rows.indexOf(state.list.querySelector('.filter-select-option.active'));
+        var next = Math.min(Math.max(at + delta, 0), rows.length - 1);
+        setActive(state, rows[next]);
+    }
+
+    function open(state) {
+        if (state.select.disabled) { return; }
+        state.panel.classList.remove('d-none');
+        state.toggle.setAttribute('aria-expanded', 'true');
+        state.search.value = '';
+        applyFilter(state);
+        // Start where the user already is, not at the top of 400 options.
+        // Matched by attribute rather than by a built-up selector: an
+        // application name is customer-controlled and may hold a quote.
+        var current = visibleRows(state).filter(function (row) {
+            return row.getAttribute('data-value') === state.select.value;
+        })[0];
+        if (current) { setActive(state, current); }
+        state.search.focus();
+    }
+
+    function close(state, refocus) {
+        state.panel.classList.add('d-none');
+        state.toggle.setAttribute('aria-expanded', 'false');
+        if (refocus) { state.toggle.focus(); }
+    }
+
+    function isOpen(state) {
+        return !state.panel.classList.contains('d-none');
     }
 
     function choose(state, value) {
         state.select.value = value;
         state.toggle.textContent = selectedLabel(state);
+        close(state, true);
         state.select.dispatchEvent(new Event('change', { bubbles: true }));
     }
 
@@ -114,10 +167,13 @@
         });
         var count = el('div', ['filter-select-count', 'small', 'text-muted']);
         var list = el('div', ['filter-select-options'], { role: 'listbox' });
+        var empty = el('div', ['filter-select-empty', 'text-muted', 'small', 'd-none']);
+        empty.textContent = t('filter_select_empty');
 
         panel.appendChild(search);
         panel.appendChild(count);
         panel.appendChild(list);
+        panel.appendChild(empty);
 
         select.parentNode.insertBefore(wrapper, select);
         wrapper.appendChild(select);
@@ -127,13 +183,43 @@
 
         var state = {
             select: select, wrapper: wrapper, toggle: toggle, panel: panel,
-            search: search, count: count, list: list, placeholder: placeholder
+            search: search, count: count, list: list, empty: empty,
+            placeholder: placeholder
         };
         select._filterSelect = state;
 
         buildRows(state);
         toggle.textContent = selectedLabel(state);
         search.addEventListener('input', function () { applyFilter(state); });
+
+        toggle.addEventListener('click', function () {
+            if (isOpen(state)) { close(state, false); } else { open(state); }
+        });
+
+        // Enter and Space on a focused button already produce a click, so
+        // handling them here too would open and immediately close the panel.
+        toggle.addEventListener('keydown', function (evt) {
+            if (evt.key === 'ArrowDown' && !isOpen(state)) {
+                evt.preventDefault();
+                open(state);
+            }
+        });
+
+        search.addEventListener('keydown', function (evt) {
+            if (evt.key === 'ArrowDown') { evt.preventDefault(); move(state, 1); }
+            else if (evt.key === 'ArrowUp') { evt.preventDefault(); move(state, -1); }
+            else if (evt.key === 'Escape') { evt.preventDefault(); close(state, true); }
+            else if (evt.key === 'Tab') { close(state, false); }
+            else if (evt.key === 'Enter') {
+                evt.preventDefault();   // never submit the form from the filter box
+                var active = state.list.querySelector('.filter-select-option.active');
+                if (active) { choose(state, active.getAttribute('data-value')); }
+            }
+        });
+
+        document.addEventListener('click', function (evt) {
+            if (isOpen(state) && !wrapper.contains(evt.target)) { close(state, false); }
+        });
 
         return wrapper;
     }
