@@ -300,5 +300,68 @@ test('a query matching nothing shows the empty message', () => {
   assert.strictEqual(ctx.count.textContent, 'Showing 0 of 3');
 });
 
+console.log('\nfilter-select: refresh and disabled state\n');
+
+/** What the template and raw-config pages do: replace the options wholesale
+ *  after the account changes, then tell the widget to catch up. */
+function replaceOptions(ctx, pairs) {
+  ctx.select.children.slice().forEach(opt => opt.remove());
+  pairs.forEach(([value, label]) => {
+    const opt = new Element('option', { value: value });
+    opt.value = value;
+    opt.textContent = label;
+    ctx.select.appendChild(opt);
+  });
+  ctx.select.value = '';
+}
+
+test('refresh picks up options replaced after enhancement', () => {
+  const ctx = setup();
+  replaceOptions(ctx, [['', 'Select an application...'], ['new.example.com', 'new.example.com']]);
+  ctx.sandbox.waasFilterSelect.refresh(ctx.select);
+
+  assert.deepStrictEqual(ctx.rows().map(r => r.textContent), ['new.example.com']);
+  assert.strictEqual(ctx.toggle.textContent, 'Select an application...');
+});
+
+test('refresh closes an open panel and clears the stale query', () => {
+  const ctx = setup();
+  ctx.toggle.dispatch('click');
+  type(ctx, 'mid');
+  ctx.sandbox.waasFilterSelect.refresh(ctx.select);
+
+  assert.ok(!isOpen(ctx), 'an open panel would still be showing the old account');
+  assert.strictEqual(ctx.search.value, '');
+  assert.strictEqual(ctx.count.textContent, '');
+  assert.strictEqual(ctx.visible().length, 3);
+});
+
+test('refresh mirrors the select disabled state onto the toggle', () => {
+  const ctx = setup();
+  assert.strictEqual(ctx.toggle.disabled, false);
+
+  ctx.select.disabled = true;
+  ctx.sandbox.waasFilterSelect.refresh(ctx.select);
+  assert.strictEqual(ctx.toggle.disabled, true);
+
+  ctx.select.disabled = false;
+  ctx.sandbox.waasFilterSelect.refresh(ctx.select);
+  assert.strictEqual(ctx.toggle.disabled, false);
+});
+
+test('a select disabled at enhance time renders a disabled toggle that will not open', () => {
+  const ctx = setup({ disabled: true });
+
+  assert.strictEqual(ctx.toggle.disabled, true);
+  ctx.toggle.dispatch('click');
+  assert.ok(!isOpen(ctx));
+});
+
+test('refresh on an unenhanced select is a no-op', () => {
+  const ctx = setup();
+  const plain = makeSelect();
+  assert.strictEqual(ctx.sandbox.waasFilterSelect.refresh(plain), null);
+});
+
 console.log(`\n${passed} passed, ${failed} failed\n`);
 process.exit(failed ? 1 : 0);

@@ -141,17 +141,19 @@
         state.select.dispatchEvent(new Event('change', { bubbles: true }));
     }
 
+    /** The label of the empty-valued option, shown when nothing is chosen. */
+    function placeholderOf(select) {
+        for (var i = 0; i < select.options.length; i++) {
+            if (select.options[i].value === '') { return select.options[i].textContent; }
+        }
+        return '';
+    }
+
     function enhance(select) {
         if (!select || select.tagName !== 'SELECT') { return null; }
         if (select._filterSelect) { return select._filterSelect.wrapper; }
 
-        var placeholder = '';
-        for (var i = 0; i < select.options.length; i++) {
-            if (select.options[i].value === '') {
-                placeholder = select.options[i].textContent;
-                break;
-            }
-        }
+        var placeholder = placeholderOf(select);
 
         var wrapper = el('div', ['filter-select']);
         var toggle = el('button', ['form-select', 'text-start', 'filter-select-toggle'], {
@@ -190,6 +192,7 @@
 
         buildRows(state);
         toggle.textContent = selectedLabel(state);
+        toggle.disabled = !!select.disabled;
         search.addEventListener('input', function () { applyFilter(state); });
 
         toggle.addEventListener('click', function () {
@@ -224,7 +227,27 @@
         return wrapper;
     }
 
-    window.waasFilterSelect = { enhance: enhance };
+    /**
+     * Catch up with a select whose options, value or disabled state were
+     * replaced after enhancement — what the template and raw-config pages do
+     * once an account is picked. Closes the panel and drops the old query, so
+     * a filter typed against the previous account cannot survive the switch.
+     */
+    function refresh(select) {
+        var state = select && select._filterSelect;
+        if (!state) { return null; }
+
+        close(state, false);
+        state.search.value = '';
+        state.placeholder = placeholderOf(select);
+        buildRows(state);
+        applyFilter(state);
+        state.toggle.textContent = selectedLabel(state);
+        state.toggle.disabled = !!select.disabled;
+        return state.wrapper;
+    }
+
+    window.waasFilterSelect = { enhance: enhance, refresh: refresh };
 
     document.addEventListener('DOMContentLoaded', function () {
         document.querySelectorAll('select[data-filter-select]').forEach(function (select) {
