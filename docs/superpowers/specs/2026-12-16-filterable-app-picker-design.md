@@ -149,10 +149,14 @@ rewriting their options and after toggling `disabled`.
 
 Independent of the widget, and applied so a non-JS user benefits too:
 
-- Jinja loops sort with `|sort(attribute=..., case_sensitive=False)` in
-  `traffic/new.html`, `traffic/compare_new.html`, `certificates/upload.html`.
-- The JS populate sites in `templates/view.html` and `features/view.html` sort
-  with `localeCompare` before appending options.
+All of it server-side, so it holds with JavaScript off and a missing name
+cannot raise mid-render:
+
+- `traffic.new_pull`, `traffic_compare.new` and `certificates.upload_certificate`
+  sort the list they already normalise, before it reaches the template.
+- `applications.api_list_applications` sorts its payload, which covers all
+  three JS-populated pickers at once (`templates/view.html` ×2,
+  `features/view.html`) — they are its only callers.
 
 ### Strings
 
