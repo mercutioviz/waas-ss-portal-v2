@@ -1,0 +1,182 @@
+'use strict';
+/**
+ * Tests for app/static/js/filter-select.js — the type-to-filter picker that
+ * replaces a plain <select> on the portal's application dropdowns.
+ *
+ * The two properties worth the most here are the ones a careless rewrite
+ * would quietly lose:
+ *
+ *   - the native <select> stays in the DOM, keeps its value, and is never
+ *     hidden with display:none (Chrome refuses to submit a form whose
+ *     invalid required control is not focusable, and shows nothing);
+ *   - option labels are application names, i.e. customer-controlled text, so
+ *     rows are built with textContent and never innerHTML.
+ *
+ * Run:
+ *   node tests/js/test_filter_select.js
+ */
+const assert = require('assert');
+const { Element, makeDocument, loadScript } = require('./dom_stub');
+
+let passed = 0, failed = 0;
+
+function test(name, fn) {
+  try {
+    fn();
+    console.log(`  ✓  ${name}`);
+    passed++;
+  } catch (err) {
+    console.error(`  ✗  ${name}`);
+    console.error(`     ${err.message}`);
+    failed++;
+  }
+}
+
+const APPS = [
+  ['', 'Select an application...'],
+  ['Alpha.example.com', 'Alpha.example.com'],
+  ['mid.example.com', 'mid.example.com'],
+  ['zeta.example.com', 'zeta.example.com'],
+];
+
+function makeSelect(pairs, attrs) {
+  const select = new Element('select', Object.assign({ 'data-filter-select': '' }, attrs || {}));
+  (pairs || APPS).forEach(([value, label]) => {
+    const opt = new Element('option', { value: value });
+    opt.value = value;
+    opt.textContent = label;
+    select.appendChild(opt);
+  });
+  return select;
+}
+
+/**
+ * Build a page holding one enhanced select (plus any extra selects that must
+ * NOT be enhanced) and load the widget against it.
+ */
+function setup(opts) {
+  opts = opts || {};
+  const container = new Element('div');
+  const select = opts.select || makeSelect(opts.options);
+  if (opts.value !== undefined) select.value = opts.value;
+  if (opts.disabled) select.disabled = true;
+  container.appendChild(select);
+  (opts.extraSelects || []).forEach(s => container.appendChild(s));
+
+  const doc = makeDocument({ 'select[data-filter-select]': [select] }, {});
+  const sandbox = loadScript(doc, 'app/static/js/filter-select.js', opts.globals || {});
+
+  const wrapper = container.querySelector('.filter-select');
+  return {
+    doc, sandbox, container, select, wrapper,
+    toggle: wrapper && wrapper.querySelector('.filter-select-toggle'),
+    panel: wrapper && wrapper.querySelector('.filter-select-panel'),
+    search: wrapper && wrapper.querySelector('.filter-select-search'),
+    count: wrapper && wrapper.querySelector('.filter-select-count'),
+    rows: () => wrapper.querySelectorAll('.filter-select-option'),
+    visible: () => wrapper.querySelectorAll('.filter-select-option')
+      .filter(r => !r.classList.contains('d-none')),
+  };
+}
+
+function type(ctx, query) {
+  ctx.search.value = query;
+  ctx.search.dispatch('input');
+}
+
+console.log('\nfilter-select: enhance, filter, choose\n');
+
+test('only marked selects are enhanced', () => {
+  const plain = new Element('select');
+  plain.appendChild(new Element('option'));
+  const ctx = setup({ extraSelects: [plain] });
+
+  assert.ok(ctx.wrapper, 'the marked select should be wrapped');
+  assert.strictEqual(plain.parentNode, ctx.container);
+  assert.strictEqual(plain.classList.contains('filter-select-native'), false);
+});
+
+test('the native select is kept and never display:none', () => {
+  const ctx = setup();
+
+  assert.ok(ctx.wrapper.contains(ctx.select), 'select should live inside the wrapper');
+  assert.ok(ctx.select.classList.contains('filter-select-native'));
+  assert.ok(!ctx.select.style.display,
+    `select must not be hidden with an inline display (got ${ctx.select.style.display})`);
+});
+
+test('the button shows the selected option label on load', () => {
+  const ctx = setup({ value: 'mid.example.com' });
+
+  assert.strictEqual(ctx.toggle.textContent, 'mid.example.com');
+  assert.strictEqual(ctx.select.value, 'mid.example.com',
+    'enhancing must not disturb a preselected value');
+});
+
+test('with nothing selected the button shows the placeholder option', () => {
+  const ctx = setup();
+  assert.strictEqual(ctx.toggle.textContent, 'Select an application...');
+});
+
+test('typing filters options case-insensitively by substring', () => {
+  const ctx = setup();
+  type(ctx, 'ALPH');
+  assert.deepStrictEqual(ctx.visible().map(r => r.textContent), ['Alpha.example.com']);
+
+  type(ctx, '.example.com');
+  assert.strictEqual(ctx.visible().length, 3);
+
+  type(ctx, '');
+  assert.strictEqual(ctx.visible().length, 3, 'clearing the query restores every option');
+});
+
+test('the count line reports visible of total', () => {
+  const ctx = setup();
+  assert.strictEqual(ctx.count.textContent, '', 'no count until something is typed');
+
+  type(ctx, 'mid');
+  assert.strictEqual(ctx.count.textContent, 'Showing 1 of 3');
+});
+
+test('clicking an option writes the value and dispatches a bubbling change', () => {
+  const ctx = setup();
+  const seen = [];
+  ctx.container.addEventListener('change', evt => seen.push(evt));
+
+  ctx.rows().find(r => r.textContent === 'zeta.example.com').dispatch('click');
+
+  assert.strictEqual(ctx.select.value, 'zeta.example.com');
+  assert.strictEqual(ctx.toggle.textContent, 'zeta.example.com');
+  assert.strictEqual(seen.length, 1, 'change must reach listeners above the select');
+  assert.strictEqual(seen[0].bubbles, true);
+});
+
+test('option labels are set as text, never as markup', () => {
+  const nasty = '<img src=x onerror=1>';
+  const ctx = setup({ options: [['', 'Pick one'], [nasty, nasty]] });
+  const row = ctx.rows()[0];
+
+  assert.strictEqual(row.textContent, nasty);
+  assert.strictEqual(row.children.length, 0, 'the label must not be parsed as markup');
+});
+
+test('the placeholder option is not offered as a row', () => {
+  const ctx = setup();
+  assert.strictEqual(ctx.rows().length, 3);
+});
+
+test('enhance is idempotent', () => {
+  const ctx = setup();
+  ctx.sandbox.waasFilterSelect.enhance(ctx.select);
+
+  assert.strictEqual(ctx.container.querySelectorAll('.filter-select').length, 1);
+  assert.strictEqual(ctx.rows().length, 3);
+});
+
+test('enhance ignores anything that is not a select', () => {
+  const ctx = setup();
+  assert.strictEqual(ctx.sandbox.waasFilterSelect.enhance(new Element('div')), null);
+});
+
+console.log(`\n${passed} passed, ${failed} failed\n`);
+process.exit(failed ? 1 : 0);

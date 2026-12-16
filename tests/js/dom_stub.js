@@ -18,6 +18,24 @@ class ClassList {
   contains(c) { return this._set().has(c); }
 }
 
+/**
+ * Does `el` match a simple selector? Handles an optional tag name followed by
+ * any number of `.class` and `[attr]` / `[attr="value"]` clauses.
+ */
+function matches(el, sel) {
+  const parts = sel.trim().match(/^([a-zA-Z][\w-]*)?((?:\.[\w-]+|\[[^\]]+\])*)$/);
+  if (!parts) throw new Error(`dom_stub: unsupported selector ${sel}`);
+  if (parts[1] && el.tagName !== parts[1].toUpperCase()) return false;
+  const clauses = parts[2].match(/\.[\w-]+|\[[^\]]+\]/g) || [];
+  return clauses.every(clause => {
+    if (clause[0] === '.') return el.classList.contains(clause.slice(1));
+    const attr = clause.slice(1, -1).match(/^([\w-]+)(?:=["']?([^"']*)["']?)?$/);
+    if (!attr) throw new Error(`dom_stub: unsupported selector ${sel}`);
+    if (attr[2] === undefined) return el.hasAttribute(attr[1]);
+    return el.getAttribute(attr[1]) === attr[2];
+  });
+}
+
 class Element {
   constructor(tag, attrs, classes) {
     this.tagName = (tag || 'div').toUpperCase();
@@ -34,6 +52,69 @@ class Element {
     this._valid = true;
     // Records native form.submit() calls — the thing we most want to assert on
     this.submitted = 0;
+    // Tree, for scripts that build DOM rather than just toggling classes
+    this.children = [];
+    this.parentNode = null;
+    this._doc = null;
+    this.focused = 0;
+  }
+
+  // --- tree ---------------------------------------------------------------
+
+  appendChild(child) {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    child._doc = child._doc || this._doc;
+    this.children.push(child);
+    return child;
+  }
+
+  insertBefore(child, ref) {
+    const at = this.children.indexOf(ref);
+    if (at < 0) return this.appendChild(child);
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    child._doc = child._doc || this._doc;
+    this.children.splice(at, 0, child);
+    return child;
+  }
+
+  removeChild(child) {
+    const at = this.children.indexOf(child);
+    if (at >= 0) this.children.splice(at, 1);
+    child.parentNode = null;
+    return child;
+  }
+
+  remove() { if (this.parentNode) this.parentNode.removeChild(this); }
+
+  contains(el) {
+    for (let n = el; n; n = n.parentNode) { if (n === this) return true; }
+    return false;
+  }
+
+  /** OPTION children, the way a real <select> exposes them. */
+  get options() { return this.children.filter(c => c.tagName === 'OPTION'); }
+
+  focus() {
+    this.focused++;
+    if (this._doc) this._doc.activeElement = this;
+  }
+
+  scrollIntoView() {}
+
+  // --- events -------------------------------------------------------------
+
+  /** Real-ish dispatch for `new Event(type, {bubbles})`, with propagation. */
+  dispatchEvent(evt) {
+    let defaultPrevented = false;
+    evt.target = evt.target || this;
+    evt.preventDefault = () => { defaultPrevented = true; };
+    evt.stopPropagation = evt.stopPropagation || function () {};
+    for (let n = this; n; n = evt.bubbles ? n.parentNode : null) {
+      (n._listeners[evt.type] || []).forEach(fn => fn.call(n, evt));
+    }
+    return !defaultPrevented;
   }
 
   getAttribute(n) { return Object.prototype.hasOwnProperty.call(this._attrs, n) ? this._attrs[n] : null; }
@@ -58,8 +139,20 @@ class Element {
 
   checkValidity() { return this._valid; }
   closest() { return null; }
-  querySelector() { return null; }
-  querySelectorAll() { return []; }
+
+  /** Subtree search. Supports `tag`, `.class`, `[attr]`, `[attr="v"]` and
+   *  compounds of those — enough for the markup the portal's scripts build. */
+  querySelector(sel) { return this.querySelectorAll(sel)[0] || null; }
+
+  querySelectorAll(sel) {
+    const out = [];
+    const walk = node => node.children.forEach(child => {
+      if (matches(child, sel)) out.push(child);
+      walk(child);
+    });
+    walk(this);
+    return out;
+  }
 
   /**
    * Native submit(): per the HTML spec this does NOT fire submit listeners.
@@ -79,14 +172,27 @@ function makeDocument(routes, ids) {
   const doc = {
     _listeners: {},
     body: body,
+    activeElement: null,
     documentElement: new Element('html', { 'data-bs-theme': 'light' }),
-    createElement: tag => new Element(tag),
+    createElement(tag) { const el = new Element(tag); el._doc = doc; return el; },
     execCommand: () => {},
     querySelectorAll(sel) { return routes[sel] || []; },
     querySelector(sel) { return (routes[sel] || [])[0] || null; },
     getElementById(id) { return ids[id] || null; },
     addEventListener(type, fn) { (doc._listeners[type] = doc._listeners[type] || []).push(fn); },
-    /** Run the DOMContentLoaded handlers app.js registers at load. */
+    /** Fire a document-level event (outside clicks, keydowns). */
+    dispatch(type, extra) {
+      let defaultPrevented = false;
+      const evt = Object.assign({
+        type,
+        target: doc,
+        preventDefault() { defaultPrevented = true; },
+        stopPropagation() {},
+      }, extra || {});
+      (doc._listeners[type] || []).forEach(fn => fn.call(doc, evt));
+      return !defaultPrevented;
+    },
+    /** Run the DOMContentLoaded handlers a script registers at load. */
     ready() { (doc._listeners['DOMContentLoaded'] || []).forEach(fn => fn()); },
   };
   return doc;
@@ -106,24 +212,29 @@ function makeBootstrap() {
 }
 
 /**
- * Load app/static/js/app.js into a sandbox wired to the given document.
- * Returns the sandbox so tests can inspect window.showLoading etc.
+ * Load a repo-relative script into a sandbox wired to the given document,
+ * run its DOMContentLoaded handlers, and return the sandbox.
+ *
+ * @param {object} doc     - from makeDocument()
+ * @param {string} relPath - path from the repo root, e.g. 'app/static/js/app.js'
+ * @param {object} extras  - extra globals (bootstrap, i18n, …)
  */
-function loadAppJs(doc, bootstrap) {
+function loadScript(doc, relPath, extras) {
   const fs = require('fs');
   const path = require('path');
   const vm = require('vm');
   const src = fs.readFileSync(
-    path.join(__dirname, '..', '..', 'app', 'static', 'js', 'app.js'), 'utf8');
+    path.join(__dirname, '..', '..', ...relPath.split('/')), 'utf8');
 
   const sandbox = {
     document: doc,
-    bootstrap: bootstrap,
     console: console,
     setTimeout: () => 0,
     clearTimeout: () => {},
     fetch: () => Promise.resolve(),
+    Event: class { constructor(type, opts) { this.type = type; this.bubbles = !!(opts && opts.bubbles); } },
   };
+  Object.assign(sandbox, extras || {});
   sandbox.window = sandbox;
   sandbox.window.location = { pathname: '/', href: '' };
   sandbox.localStorage = {
@@ -140,4 +251,12 @@ function loadAppJs(doc, bootstrap) {
   return sandbox;
 }
 
-module.exports = { Element, makeDocument, makeBootstrap, loadAppJs };
+/**
+ * Load app/static/js/app.js into a sandbox wired to the given document.
+ * Returns the sandbox so tests can inspect window.showLoading etc.
+ */
+function loadAppJs(doc, bootstrap) {
+  return loadScript(doc, 'app/static/js/app.js', { bootstrap: bootstrap });
+}
+
+module.exports = { Element, makeDocument, makeBootstrap, loadAppJs, loadScript };
