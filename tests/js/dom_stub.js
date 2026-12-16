@@ -19,6 +19,32 @@ class ClassList {
 }
 
 /**
+ * What querySelectorAll returns: array-LIKE, not an Array.
+ *
+ * This fidelity matters. A real NodeList has `length`, indexing, `item()`,
+ * `forEach` and iteration — and no `filter`, `map`, `find`, `indexOf` or
+ * `slice`. A stub that returned a plain Array let filter-select.js ship a
+ * `NodeList.filter(...)` call that threw in every browser while all 27 Node
+ * tests passed. Test code that wants array methods spreads it: `[...qsa]`.
+ */
+class NodeListStub {
+  constructor(items) {
+    items.forEach((node, i) => { this[i] = node; });
+    this.length = items.length;
+  }
+
+  item(i) { return Object.prototype.hasOwnProperty.call(this, i) ? this[i] : null; }
+
+  forEach(fn, thisArg) {
+    for (let i = 0; i < this.length; i++) { fn.call(thisArg, this[i], i, this); }
+  }
+
+  *[Symbol.iterator]() {
+    for (let i = 0; i < this.length; i++) { yield this[i]; }
+  }
+}
+
+/**
  * Does `el` match a simple selector? Handles an optional tag name followed by
  * any number of `.class` and `[attr]` / `[attr="value"]` clauses.
  */
@@ -151,7 +177,7 @@ class Element {
       walk(child);
     });
     walk(this);
-    return out;
+    return new NodeListStub(out);
   }
 
   /**
@@ -176,7 +202,7 @@ function makeDocument(routes, ids) {
     documentElement: new Element('html', { 'data-bs-theme': 'light' }),
     createElement(tag) { const el = new Element(tag); el._doc = doc; return el; },
     execCommand: () => {},
-    querySelectorAll(sel) { return routes[sel] || []; },
+    querySelectorAll(sel) { return new NodeListStub(routes[sel] || []); },
     querySelector(sel) { return (routes[sel] || [])[0] || null; },
     getElementById(id) { return ids[id] || null; },
     addEventListener(type, fn) { (doc._listeners[type] = doc._listeners[type] || []).push(fn); },
@@ -259,4 +285,4 @@ function loadAppJs(doc, bootstrap) {
   return loadScript(doc, 'app/static/js/app.js', { bootstrap: bootstrap });
 }
 
-module.exports = { Element, makeDocument, makeBootstrap, loadAppJs, loadScript };
+module.exports = { Element, NodeListStub, makeDocument, makeBootstrap, loadAppJs, loadScript };

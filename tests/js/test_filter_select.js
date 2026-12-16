@@ -73,8 +73,9 @@ function setup(opts) {
     panel: wrapper && wrapper.querySelector('.filter-select-panel'),
     search: wrapper && wrapper.querySelector('.filter-select-search'),
     count: wrapper && wrapper.querySelector('.filter-select-count'),
-    rows: () => wrapper.querySelectorAll('.filter-select-option'),
-    visible: () => wrapper.querySelectorAll('.filter-select-option')
+    // Spread: querySelectorAll returns a NodeList-like, as the browser's does.
+    rows: () => [...wrapper.querySelectorAll('.filter-select-option')],
+    visible: () => [...wrapper.querySelectorAll('.filter-select-option')]
       .filter(r => !r.classList.contains('d-none')),
   };
 }
@@ -361,6 +362,84 @@ test('refresh on an unenhanced select is a no-op', () => {
   const ctx = setup();
   const plain = makeSelect();
   assert.strictEqual(ctx.sandbox.waasFilterSelect.refresh(plain), null);
+});
+
+console.log('\nfilter-select: the hidden select, and what a screen reader gets\n');
+
+test('the hidden native select is taken out of the tab order', () => {
+  const ctx = setup();
+
+  // opacity:0 does NOT remove an element from sequential focus navigation, so
+  // without this the tab order runs: account → invisible select → button, and
+  // arrowing inside the invisible select changes the value under the label.
+  assert.strictEqual(ctx.select.getAttribute('tabindex'), '-1');
+  assert.strictEqual(ctx.select.getAttribute('aria-hidden'), 'true');
+});
+
+test('a change on the native select resyncs the toggle label', () => {
+  const ctx = setup();
+
+  ctx.select.value = 'mid.example.com';
+  ctx.select.dispatch('change');
+
+  assert.strictEqual(ctx.toggle.textContent, 'mid.example.com',
+    'the button must never show one application while the form submits another');
+});
+
+test('the toggle borrows the label that pointed at the select', () => {
+  const label = new Element('label', { for: 'appSelect' });
+  label.textContent = 'Application';
+  const select = makeSelect(null, { id: 'appSelect' });
+  select.labels = [label];
+  const ctx = setup({ select: select });
+
+  const labelId = label.getAttribute('id');
+  assert.ok(labelId, 'the label needs an id to be referenced');
+  assert.strictEqual(ctx.toggle.getAttribute('aria-labelledby'), labelId);
+});
+
+test('the search box is a combobox tied to the list', () => {
+  const ctx = setup();
+
+  assert.strictEqual(ctx.search.getAttribute('role'), 'combobox');
+  assert.strictEqual(ctx.search.getAttribute('aria-expanded'), 'false');
+  assert.strictEqual(ctx.search.getAttribute('aria-controls'),
+    ctx.wrapper.querySelector('.filter-select-options').getAttribute('id'));
+
+  ctx.toggle.dispatch('click');
+  assert.strictEqual(ctx.search.getAttribute('aria-expanded'), 'true');
+});
+
+test('the active row is named by aria-activedescendant', () => {
+  const ctx = setup();
+  ctx.toggle.dispatch('click');
+  key(ctx.search, 'ArrowDown');
+
+  const active = activeRow(ctx);
+  assert.ok(active.getAttribute('id'), 'rows need ids to be referenced');
+  assert.strictEqual(ctx.search.getAttribute('aria-activedescendant'),
+    active.getAttribute('id'));
+});
+
+test('the count and empty lines are polite live regions', () => {
+  const ctx = setup();
+  assert.strictEqual(ctx.count.getAttribute('aria-live'), 'polite');
+  assert.strictEqual(
+    ctx.wrapper.querySelector('.filter-select-empty').getAttribute('aria-live'), 'polite');
+});
+
+test('refresh re-enables a toggle whose select was enabled', () => {
+  // The template and raw-config pickers start disabled and are enabled once
+  // the account's applications arrive. If refresh throws or skips this, the
+  // picker stays greyed out forever.
+  const ctx = setup({ disabled: true });
+  replaceOptions(ctx, [['', 'Select an application...'], ['new.example.com', 'new.example.com']]);
+  ctx.select.disabled = false;
+  ctx.sandbox.waasFilterSelect.refresh(ctx.select);
+
+  assert.strictEqual(ctx.toggle.disabled, false);
+  ctx.toggle.dispatch('click');
+  assert.ok(isOpen(ctx));
 });
 
 console.log(`\n${passed} passed, ${failed} failed\n`);

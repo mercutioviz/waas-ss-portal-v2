@@ -27,8 +27,16 @@
         showing_x_of_y: 'Showing %(visible)s of %(total)s'
     };
 
+    var seq = 0;   // makes the ids ARIA has to reference unique per page
+
     function t(key) {
         return (window.i18n && window.i18n[key]) || FALLBACK[key];
+    }
+
+    /** querySelectorAll returns a NodeList, which has no filter/indexOf/map.
+     *  Everything here goes through this before using an Array method. */
+    function all(root, selector) {
+        return Array.prototype.slice.call(root.querySelectorAll(selector));
     }
 
     function el(tag, classes, attrs) {
@@ -48,19 +56,20 @@
     }
 
     function buildRows(state) {
-        state.list.querySelectorAll('.filter-select-option').forEach(function (row) {
+        all(state.list, '.filter-select-option').forEach(function (row) {
             row.remove();
         });
         var options = state.select.options;
         for (var i = 0; i < options.length; i++) {
             if (options[i].value === '') { continue; }   // the placeholder
-            state.list.appendChild(buildRow(state, options[i]));
+            state.list.appendChild(buildRow(state, options[i], i));
         }
     }
 
-    function buildRow(state, option) {
+    function buildRow(state, option, index) {
         var row = el('div', ['filter-select-option'], {
             role: 'option',
+            id: state.id + '-option-' + index,   // referenced by aria-activedescendant
             'data-value': option.value
         });
         row.textContent = option.textContent;
@@ -69,24 +78,29 @@
     }
 
     function visibleRows(state) {
-        return state.list.querySelectorAll('.filter-select-option')
+        return all(state.list, '.filter-select-option')
             .filter(function (row) { return !row.classList.contains('d-none'); });
     }
 
     function setActive(state, row) {
-        state.list.querySelectorAll('.filter-select-option').forEach(function (other) {
+        all(state.list, '.filter-select-option').forEach(function (other) {
             other.classList.remove('active');
-            other.removeAttribute('aria-selected');
+            other.setAttribute('aria-selected', 'false');
         });
-        if (!row) { return; }
+        if (!row) {
+            state.search.removeAttribute('aria-activedescendant');
+            return;
+        }
         row.classList.add('active');
         row.setAttribute('aria-selected', 'true');
+        // What a screen reader announces as the user arrows through the list.
+        state.search.setAttribute('aria-activedescendant', row.getAttribute('id'));
         row.scrollIntoView({ block: 'nearest' });
     }
 
     function applyFilter(state) {
         var query = (state.search.value || '').toLowerCase().trim();
-        var rows = state.list.querySelectorAll('.filter-select-option');
+        var rows = all(state.list, '.filter-select-option');
         var visible = 0;
         rows.forEach(function (row) {
             var match = !query || row.textContent.toLowerCase().indexOf(query) !== -1;
@@ -112,6 +126,7 @@
         if (state.select.disabled) { return; }
         state.panel.classList.remove('d-none');
         state.toggle.setAttribute('aria-expanded', 'true');
+        state.search.setAttribute('aria-expanded', 'true');
         state.search.value = '';
         applyFilter(state);
         // Start where the user already is, not at the top of 400 options.
@@ -127,6 +142,7 @@
     function close(state, refocus) {
         state.panel.classList.add('d-none');
         state.toggle.setAttribute('aria-expanded', 'false');
+        state.search.setAttribute('aria-expanded', 'false');
         if (refocus) { state.toggle.focus(); }
     }
 
@@ -154,6 +170,7 @@
         if (select._filterSelect) { return select._filterSelect.wrapper; }
 
         var placeholder = placeholderOf(select);
+        var id = 'filter-select-' + (++seq);
 
         var wrapper = el('div', ['filter-select']);
         var toggle = el('button', ['form-select', 'text-start', 'filter-select-toggle'], {
@@ -162,14 +179,26 @@
             'aria-expanded': 'false'
         });
         var panel = el('div', ['filter-select-panel', 'd-none']);
+        var list = el('div', ['filter-select-options'], {
+            role: 'listbox',
+            id: id + '-list'
+        });
         var search = el('input', ['form-control', 'form-control-sm', 'filter-select-search'], {
             type: 'text',
             placeholder: t('filter_select_search'),
-            'aria-label': t('filter_select_search')
+            'aria-label': t('filter_select_search'),
+            role: 'combobox',
+            'aria-autocomplete': 'list',
+            'aria-expanded': 'false',
+            'aria-controls': id + '-list'
         });
-        var count = el('div', ['filter-select-count', 'small', 'text-muted']);
-        var list = el('div', ['filter-select-options'], { role: 'listbox' });
-        var empty = el('div', ['filter-select-empty', 'text-muted', 'small', 'd-none']);
+        // Announced as they change: "Showing 3 of 387", "No matches."
+        var count = el('div', ['filter-select-count', 'small', 'text-muted'], {
+            'aria-live': 'polite'
+        });
+        var empty = el('div', ['filter-select-empty', 'text-muted', 'small', 'd-none'], {
+            'aria-live': 'polite'
+        });
         empty.textContent = t('filter_select_empty');
 
         panel.appendChild(search);
@@ -182,11 +211,26 @@
         wrapper.appendChild(toggle);
         wrapper.appendChild(panel);
         select.classList.add('filter-select-native');
+        // The select is hidden with opacity, which leaves it focusable and in
+        // the tab order — a keyboard user would land on an invisible control
+        // and change the value behind the button's back. Out of the tab order
+        // and out of the accessibility tree, but still focusable
+        // programmatically, so constraint validation can point at it.
+        select.setAttribute('tabindex', '-1');
+        select.setAttribute('aria-hidden', 'true');
+
+        // The page's <label for="..."> now points at a hidden control, so the
+        // button borrows it for its accessible name.
+        var label = select.labels && select.labels.length ? select.labels[0] : null;
+        if (label) {
+            if (!label.getAttribute('id')) { label.setAttribute('id', id + '-label'); }
+            toggle.setAttribute('aria-labelledby', label.getAttribute('id'));
+        }
 
         var state = {
             select: select, wrapper: wrapper, toggle: toggle, panel: panel,
             search: search, count: count, list: list, empty: empty,
-            placeholder: placeholder
+            placeholder: placeholder, id: id
         };
         select._filterSelect = state;
 
@@ -194,6 +238,14 @@
         toggle.textContent = selectedLabel(state);
         toggle.disabled = !!select.disabled;
         search.addEventListener('input', function () { applyFilter(state); });
+
+        // Belt to the tabindex's braces: whatever moves the select's value —
+        // a stray script, a restored form, the browser itself — the button
+        // never ends up naming a different application than the one that
+        // would be submitted.
+        select.addEventListener('change', function () {
+            toggle.textContent = selectedLabel(state);
+        });
 
         toggle.addEventListener('click', function () {
             if (isOpen(state)) { close(state, false); } else { open(state); }
@@ -250,7 +302,7 @@
     window.waasFilterSelect = { enhance: enhance, refresh: refresh };
 
     document.addEventListener('DOMContentLoaded', function () {
-        document.querySelectorAll('select[data-filter-select]').forEach(function (select) {
+        all(document, 'select[data-filter-select]').forEach(function (select) {
             enhance(select);
         });
     });
