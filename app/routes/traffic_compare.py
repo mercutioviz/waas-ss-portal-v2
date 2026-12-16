@@ -185,6 +185,7 @@ def new():
             if isinstance(result, dict):
                 result = result.get('results') or result.get('data') or []
             applications = result if isinstance(result, list) else []
+            applications.sort(key=lambda a: (a.get('name') or '').lower())
         except WaasApiError as e:
             error = str(e)
 

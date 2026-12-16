@@ -190,6 +190,11 @@ def api_list_applications():
                     'app_group': app.get('app_group', ''),
                 })
 
+        # The three pickers this endpoint feeds (template apply, template
+        # compare, raw-config apply) render it in order, so sort once here
+        # rather than in each of their scripts.
+        app_list.sort(key=lambda a: (a.get('name') or '').lower())
+
         # Merge v2 integer IDs when account has v2 credentials
         if account.has_v2_credentials:
             try:
