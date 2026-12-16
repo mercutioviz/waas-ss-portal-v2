@@ -8,6 +8,32 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — Filterable application pickers
+
+Every place the portal asks you to choose an application is now sorted by
+name and filters as you type. The prompt was the new-traffic-analysis form on
+an account with close to 400 applications: the options arrived in WaaS API
+order, so there was no position to scroll to, and the browser's own type-ahead
+only matches from the first character and resets after a pause.
+
+- **Sorted server-side**, at the three view routes and at
+  `/applications/api/list` — which is what feeds the three pickers that are
+  rebuilt by JavaScript after an account is chosen. An application with no
+  name sorts as `''` rather than raising mid-render.
+- **Type to filter** on the five application pickers: traffic analysis,
+  traffic comparison, certificate upload, template apply, raw-config apply.
+  Case-insensitive substring match on the name, with a "Showing 3 of 387"
+  count, arrow keys, Enter and Escape.
+- **Progressive enhancement, no new dependency.** The native `<select>` stays
+  in the DOM and remains the source of truth, so the preflight estimate, the
+  compare planner and the template preview keep working untouched — and with
+  JavaScript off the picker is still an ordinary dropdown.
+- The select is hidden by CSS and never `display:none`: Chrome refuses to
+  submit a form whose invalid `required` control cannot be focused, and shows
+  no message when it refuses, which looks like a dead button.
+- Option labels are set with `textContent`, never `innerHTML` — application
+  names are customer-controlled text.
+
 ## [v2.1.1] — 2026-12-11
 
 The Traffic Analysis Advisor, and a redirect that was quietly walking people
