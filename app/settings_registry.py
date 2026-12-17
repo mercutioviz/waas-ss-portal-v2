@@ -70,6 +70,17 @@ class Setting:
             those only coerce and bounds-check. It is here for a consumer
             that validates a submitted value before it is stored, such as
             the settings form.
+        allow_empty: Only meaningful for `value_type == 'string'`. `False`
+            (the default) means the settings form attaches `DataRequired()`
+            to the field -- a blank submission silently blanking a value
+            something else depends on (the navbar's `app_name`, the SMTP
+            relay a password reset depends on) is a worse failure than a
+            visible form error. Set `True` for the two settings where an
+            empty value is legitimate on its own terms: `mail_username`
+            (a relay that does not authenticate has none) and
+            `mail_password` (the form never renders the real password back,
+            so a blank submission means "leave it alone", not "clear it" --
+            see Review Focus 5 in `tests/test_settings_admin.py`).
     """
 
     key: str
@@ -83,6 +94,7 @@ class Setting:
     maximum: int | None = None
     apply_mode: str = 'live'
     validator: Callable[[Any], None] | None = None
+    allow_empty: bool = False
 
 
 def validate_public_base_url(value: str) -> None:
@@ -335,6 +347,7 @@ _SETTINGS: list[Setting] = [
         help_text='Leave empty for a relay that does not authenticate.',
         group='mail',
         apply_mode='reinit',
+        allow_empty=True,
     ),
     Setting(
         key='mail_password',
@@ -348,6 +361,7 @@ _SETTINGS: list[Setting] = [
         ),
         group='mail',
         apply_mode='reinit',
+        allow_empty=True,
     ),
     Setting(
         key='mail_default_sender',

@@ -14,6 +14,7 @@ validator and the `app_name` branding setting).
 from datetime import datetime, timedelta
 
 import pytest
+from werkzeug.datastructures import MultiDict
 
 from app import settings
 from app.background_tasks import run_log_pull, run_site_profile_cleanup
@@ -499,6 +500,59 @@ class TestSystemSettingsFormBounds:
         assert form.validate() is False
         assert form.public_base_url.errors
 
+    def test_validators_are_not_rebuilt_or_accumulated_per_instance(self, app):
+        """Review round 1, Important 2: the class is built once at import
+        time, so every instance's field shares the *same* `validators` list
+        object with the class-level `UnboundField` -- exactly the shape
+        Task 5 hit, where appending to that shared list in `__init__` (e.g.
+        `field.validators.append(...)`) silently grew it by one on every
+        instantiation, for the life of the process. There is no such append
+        in this form today, so this just pins that absence: instantiate
+        three times and confirm the count never moves. A regression that
+        reintroduced a per-instance `.append()` would fail this on the
+        second instantiation already."""
+        first = SystemSettingsForm()
+        before = len(first.session_lifetime_minutes.validators)
+
+        SystemSettingsForm()
+        second = SystemSettingsForm()
+        after = len(second.session_lifetime_minutes.validators)
+
+        assert after == before
+        assert first.session_lifetime_minutes.validators is second.session_lifetime_minutes.validators
+
+
+@pytest.mark.parametrize('key', ['app_name', 'public_base_url', 'mail_server', 'mail_default_sender'])
+class TestSystemSettingsFormRequiredStrings:
+    """Review round 1, Important 1: a blank submission on any of these four
+    silently blanks a value something else depends on -- the navbar's
+    `app_name` (wired in 94fa87c) or the SMTP relay a password reset
+    depends on -- with no validation error to show for it. `DataRequired()`
+    is attached to every string-typed setting except the two the registry
+    marks `allow_empty=True` (`mail_username`, legitimately blank for a
+    relay that doesn't authenticate, and `mail_password`, where blank means
+    "leave it alone", covered separately below)."""
+
+    def test_rejects_a_blank_submission(self, app, key):
+        form = SystemSettingsForm(data=_default_form_data(**{key: ''}))
+        assert form.validate() is False
+        assert getattr(form, key).errors
+
+
+class TestSystemSettingsFormAllowEmptyStrings:
+    """The other side of Important 1: the two settings the registry marks
+    `allow_empty=True` must stay optional -- `mail_username` because a
+    relay that doesn't authenticate legitimately has none, `mail_password`
+    because blank means "leave it alone" (Review Focus 5), not "clear it"."""
+
+    def test_blank_mail_username_is_accepted(self, app):
+        form = SystemSettingsForm(data=_default_form_data(mail_username=''))
+        assert form.validate() is True
+
+    def test_blank_mail_password_is_accepted(self, app):
+        form = SystemSettingsForm(data=_default_form_data(mail_password=''))
+        assert form.validate() is True
+
 
 class TestSystemSettingsFormChangedValues:
     """Task 9: `changed_values()` diffs the submission against the current
@@ -510,13 +564,25 @@ class TestSystemSettingsFormChangedValues:
         form = SystemSettingsForm(data=_default_form_data(mail_password=''))
         assert 'mail_password' not in form.changed_values()
 
-    def test_resubmitting_the_redacted_placeholder_means_unchanged(self, app, db):
+    def test_resubmitting_the_redacted_placeholder_means_unchanged(self, app, db, monkeypatch):
         """Review Focus 5's other half: the form never renders the real
         password back, only the `REDACTED` sentinel -- a submission that
-        echoes it verbatim must not be stored as the new password."""
+        echoes it verbatim must not be stored as the new password.
+
+        Review round 1, Minor 3: a plain `settings.set` + compare-against-
+        `all_effective()` version of this test can't actually catch the
+        `submitted == REDACTED` guard going missing, because
+        `all_effective()` *always* redacts `mail_password` to that same
+        sentinel -- so the generic diff (submitted != current) already
+        reads "unchanged" on its own, independent of the guard. This
+        patches `all_effective()` to return the *real* stored password
+        instead of the redacted one, so the generic diff alone would flag
+        a change, and only the explicit guard can still suppress it."""
         from app.models import REDACTED
 
-        settings.set('mail_password', 'hunter2')
+        real_current = _default_form_data(mail_password='hunter2')
+        monkeypatch.setattr(settings, 'all_effective', lambda: real_current)
+
         form = SystemSettingsForm(data=_default_form_data(mail_password=REDACTED))
         assert 'mail_password' not in form.changed_values()
 
@@ -526,4 +592,63 @@ class TestSystemSettingsFormChangedValues:
 
     def test_changed_values_is_empty_for_an_all_defaults_submission(self, app, db):
         form = SystemSettingsForm(data=_default_form_data())
+        assert form.changed_values() == {}
+
+
+def _formdata_for(data):
+    """Build a `MultiDict` the way a real browser `POST` would, from a
+    plain dict of typed values.
+
+    Every non-bool field becomes its stringified value. A bool field is
+    included only when it is `True`: an HTML checkbox omits its name from
+    the submitted body entirely when left unticked, and that is exactly
+    what `BooleanField` expects -- absence from formdata processes as
+    `False` regardless of the field's declared default, not "keep the
+    default"."""
+    formdata = MultiDict()
+    for key, setting in REGISTRY.items():
+        value = data[key]
+        if setting.value_type == 'bool':
+            if value:
+                formdata.add(key, 'y')
+            continue
+        formdata.add(key, str(value))
+    return formdata
+
+
+class TestSystemSettingsFormFormdataSubmission:
+    """Review round 1, Minor 4: every test above submits via `data=`, which
+    populates each field's `.data` directly and bypasses WTForms' own
+    string -> type coercion -- so nothing in the suite exercised the real
+    POST path a live `request.form` MultiDict takes. These three do,
+    via `formdata=` instead of `data=`."""
+
+    def test_formdata_submission_coerces_string_to_int(self, app, db):
+        formdata = _formdata_for(_default_form_data())
+        formdata['session_lifetime_minutes'] = '480'
+        form = SystemSettingsForm(formdata=formdata)
+        assert form.validate() is True
+        assert form.session_lifetime_minutes.data == 480
+        assert isinstance(form.session_lifetime_minutes.data, int)
+
+    def test_unchecked_checkbox_reads_as_false_even_though_the_default_is_true(self, app, db):
+        """`mail_use_tls` defaults to `True`; an HTML checkbox left
+        unticked sends nothing at all under its name, and that must read
+        as `False` on submit, not silently keep the default -- the one
+        case most likely to regress, since it is also the one place a
+        `data=`-built test can't tell the difference (there, "absent" and
+        "False" look identical)."""
+        data = _default_form_data()
+        assert data['mail_use_tls'] is True  # sanity: the default really is True
+        formdata = _formdata_for(data)
+        assert 'mail_use_tls' in formdata  # _formdata_for "checked" it, matching the True default
+        del formdata['mail_use_tls']  # simulate the checkbox being unticked on submission
+        form = SystemSettingsForm(formdata=formdata)
+        assert form.validate() is True
+        assert form.mail_use_tls.data is False
+
+    def test_all_defaults_formdata_submission_changes_nothing(self, app, db):
+        formdata = _formdata_for(_default_form_data())
+        form = SystemSettingsForm(formdata=formdata)
+        assert form.validate() is True
         assert form.changed_values() == {}

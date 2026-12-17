@@ -759,6 +759,17 @@ def _settings_field_class(value_type):
     return StringField
 
 
+#: Names `FlaskForm`/`Form` already give meaning to. A future registry key
+#: reusing one of these would be injected into the class body by
+#: `_build_settings_form_attrs` and clobber base `Form` behaviour (e.g. a key
+#: named `data` or `errors` shadowing the property every other field relies
+#: on) rather than raising -- `type()` doesn't know the difference between a
+#: new attribute and an override. Checked once, at import time, so a
+#: colliding key fails the whole module rather than misbehaving silently on
+#: whichever request happens to touch it first.
+_RESERVED_FORM_NAMES = frozenset({'submit', 'data', 'errors', 'validate', 'meta'})
+
+
 def _build_settings_form_attrs():
     """Build the class-body dict for `SystemSettingsForm`, one field per
     `REGISTRY` entry.
@@ -776,9 +787,23 @@ def _build_settings_form_attrs():
     """
     attrs = {}
     for setting in REGISTRY.values():
+        assert setting.key not in _RESERVED_FORM_NAMES, (
+            f'registry key {setting.key!r} collides with a reserved Form name'
+        )
+
         validators = []
         if setting.value_type == 'int':
             validators.append(NumberRange(min=setting.minimum, max=setting.maximum))
+        if setting.value_type in ('string', 'encrypted') and not setting.allow_empty:
+            # A blank submission silently blanking a value something else
+            # depends on (the navbar's app_name, the SMTP relay a password
+            # reset depends on) is a worse failure than a visible form
+            # error. `mail_username` and `mail_password` opt out via
+            # `allow_empty` -- the former is legitimately blank for a relay
+            # that doesn't authenticate, the latter because a blank
+            # submission means "leave it alone", not "clear it" (Review
+            # Focus 5).
+            validators.append(DataRequired())
         if setting.validator is not None:
             validators.append(_wrap_setting_validator(setting.validator))
 

@@ -614,15 +614,15 @@ msgstr "Configuración de endpoints"
 msgid "Create Template"
 msgstr "Crear plantilla"
 
-#: app/forms.py:792
+#: app/forms.py:817
 msgid "Save Settings"
 msgstr "Guardar configuración"
 
-#: app/forms.py:812
+#: app/forms.py:837
 msgid "The expiry warning must be less than the session lifetime."
 msgstr "El aviso de expiración debe ser menor que la duración de la sesión."
 
-#: app/forms.py:818
+#: app/forms.py:843
 msgid "Raw row retention must be shorter than analysis retention."
 msgstr "La retención de filas sin procesar debe ser menor que la retención del análisis."
 
