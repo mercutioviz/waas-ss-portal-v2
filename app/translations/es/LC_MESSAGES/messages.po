@@ -755,6 +755,45 @@ msgstr "El usuario \"%(username)s\" ha sido habilitado."
 msgid "User \"%(username)s\" has been disabled."
 msgstr "El usuario \"%(username)s\" ha sido deshabilitado."
 
+#: app/routes/admin.py:369
+msgid "WaaS Self-Service Portal: test email"
+msgstr "Portal de autoservicio WaaS: correo de prueba"
+
+#: app/routes/admin.py:371
+msgid "This is a test message sent from the portal's admin settings page to confirm the configured SMTP relay works."
+msgstr "Este es un mensaje de prueba enviado desde la página de configuración de administración del portal para confirmar que el relé SMTP configurado funciona."
+
+#: app/routes/admin.py:375
+msgid "SMTP relay did not respond in time."
+msgstr "El relé SMTP no respondió a tiempo."
+
+#: app/routes/admin.py:378
+#, python-format
+msgid "Could not send test email: %(error)s"
+msgstr "No se pudo enviar el correo de prueba: %(error)s"
+
+#: app/routes/admin.py:380
+#, python-format
+msgid "Test email sent to %(email)s."
+msgstr "Correo de prueba enviado a %(email)s."
+
+#: app/templates/admin/settings.html:3 app/templates/admin/settings.html:9
+#: app/templates/admin/settings.html:15
+msgid "Settings"
+msgstr "Configuración"
+
+#: app/templates/admin/settings.html:19
+msgid "Email (SMTP)"
+msgstr "Correo electrónico (SMTP)"
+
+#: app/templates/admin/settings.html:22
+msgid "The full administered-settings form is on its way. For now, use this to confirm the configured SMTP relay actually works."
+msgstr "El formulario completo de configuración administrada está en camino. Por ahora, úselo para confirmar que el relé SMTP configurado realmente funciona."
+
+#: app/templates/admin/settings.html:28
+msgid "Send test email"
+msgstr "Enviar correo de prueba"
+
 #: app/routes/applications.py:55
 msgid "v2 credentials not available — using v4 API."
 msgstr "Credenciales v2 no disponibles — usando API v4."

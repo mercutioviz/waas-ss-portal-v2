@@ -329,6 +329,17 @@ def settings():
     return render_template('admin/settings.html')
 
 
+#: Bounded well below gunicorn's 120s worker timeout (see CLAUDE.md) so a
+#: relay that completes the TCP handshake and then stalls — mid-STARTTLS,
+#: mid-AUTH, or just never replies — flashes a failure instead of hanging
+#: the request until nginx's own 180s proxy timeout kills it with a 504.
+#: flask_mail 0.10.0 passes smtplib no timeout at all, so without this the
+#: socket inherits Python's "block forever" default. A module attribute
+#: (not a local constant) so a test can shrink it instead of actually
+#: waiting out a real stall.
+TEST_EMAIL_TIMEOUT_SECONDS = 15
+
+
 @bp.route('/settings/test-email', methods=['POST'])
 @login_required
 @admin_required
@@ -337,20 +348,32 @@ def settings_test_email():
 
     Proves the stored SMTP settings actually work without waiting for a real
     password reset or scheduled report to surface a bad relay. A relay
-    failure here is an operational fact, not a bug in the portal, so it is
-    caught and flashed rather than allowed to 500.
+    failure here — refused, or merely unresponsive — is an operational fact,
+    not a bug in the portal, so it is caught and flashed rather than allowed
+    to 500 or to hang the request indefinitely.
+
+    The timeout uses `gevent.Timeout`, not `socket.setdefaulttimeout`: the
+    latter is process-global, and every request here runs in its own
+    greenlet sharing one process, so it would leak onto concurrent WaaS API
+    calls and log pulls. `gevent.Timeout` subclasses `BaseException` when it
+    raises itself, which `except Exception` below would not catch — so it is
+    given an explicit `TimeoutError` (an `OSError` subclass) to raise instead,
+    which the existing handler already catches.
     """
+    import gevent
     from flask_mail import Message
     from app import mail
 
-    msg = Message(
-        subject=_('WaaS Self-Service Portal: test email'),
-        recipients=[current_user.email],
-        body=_('This is a test message sent from the portal\'s admin settings '
-               'page to confirm the configured SMTP relay works.'),
-    )
     try:
-        mail.send(msg)
+        msg = Message(
+            subject=_('WaaS Self-Service Portal: test email'),
+            recipients=[current_user.email],
+            body=_('This is a test message sent from the portal\'s admin settings '
+                   'page to confirm the configured SMTP relay works.'),
+        )
+        with gevent.Timeout(TEST_EMAIL_TIMEOUT_SECONDS,
+                             TimeoutError(_('SMTP relay did not respond in time.'))):
+            mail.send(msg)
     except Exception as exc:
         flash(_('Could not send test email: %(error)s', error=str(exc)), 'danger')
     else:

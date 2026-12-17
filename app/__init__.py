@@ -493,6 +493,17 @@ def create_app(config_name='default'):
             from app import settings
             settings.sync_to_config(app)
 
+            # sync_to_config skips the six mail_* settings — none of them
+            # carries a config_key, because applying them takes more than an
+            # app.config write (see settings.apply_mail_config). Without this
+            # call, a saved SMTP setting is correctly stored and returned by
+            # settings.get, but app.extensions['mail'] still holds the
+            # Config.MAIL_* environment defaults on every fresh process start
+            # until something calls settings.set on a mail_* key again —
+            # which, under gunicorn's preload_app, is the single arbiter
+            # process whose Mail state every forked worker inherits.
+            settings.apply_mail_config(app)
+
     # Start scheduler (avoid double-start in debug reloader; skip under pytest)
     if (not app.debug or os.environ.get('WERKZEUG_RUN_MAIN') == 'true') \
             and not app.config.get('TESTING'):

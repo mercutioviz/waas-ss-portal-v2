@@ -268,3 +268,76 @@ class TestTestEmailRoute:
     def test_test_email_requires_login(self, client, db):
         resp = client.post('/admin/settings/test-email')
         assert resp.status_code == 302
+
+    def test_test_email_times_out_without_hanging_or_a_500(self, client, db, logged_in_admin,
+                                                             monkeypatch):
+        """Review Focus 3, round 2: 'unreachable' also means a relay that
+        completes the TCP handshake and then never replies, not just one
+        that refuses the connection outright. No real socket is opened —
+        `mail.send` is stubbed to block on `gevent.sleep`, which is exactly
+        the kind of call `gevent.Timeout` is able to interrupt, and the
+        route's timeout is shrunk so the test doesn't actually wait out a
+        real stall."""
+        import gevent
+
+        import app.routes.admin as admin_mod
+        monkeypatch.setattr(admin_mod, 'TEST_EMAIL_TIMEOUT_SECONDS', 0.05)
+
+        def _hang(msg):
+            gevent.sleep(5)
+
+        monkeypatch.setattr('app.mail.send', _hang)
+        resp = client.post('/admin/settings/test-email', follow_redirects=True)
+        assert resp.status_code == 200
+        assert 'Could not send' in resp.get_data(as_text=True)
+        assert 'did not respond in time' in resp.get_data(as_text=True)
+
+
+class TestMailConfigAppliesAtStartup:
+    """Important 1 fix: `sync_to_config` skips the six `mail_*` keys (none
+    carries a `config_key`), so without a dedicated startup call, a value
+    stored by an *earlier* process is correctly returned by `settings.get`
+    but never reaches a *new* process's `app.extensions['mail']` until
+    someone calls `settings.set` on a mail_* key again. Under gunicorn's
+    `preload_app`, that earlier process is the one-and-only `create_app()`
+    call in the arbiter — every forked worker inherits its Mail state
+    read-only, so this is not a cosmetic gap, it is "every scheduled report
+    for the life of the process uses the wrong relay."
+
+    This needs the real (non-`SKIP_DB_INIT`) startup path, not the `app`
+    fixture, which always runs under `SKIP_DB_INIT=1`. Building the app
+    directly here, with the scheduler kept off by using the `testing` config
+    (its own `SQLALCHEMY_DATABASE_URI` is swapped to a real tmp file so the
+    stored row survives between the two `create_app()` calls, the same way
+    the `app` fixture does it for the normal path)."""
+
+    def test_a_previously_stored_mail_server_is_applied_on_a_fresh_start(self, tmp_path, monkeypatch):
+        from config import TestingConfig
+        from app import create_app
+        from app import db as _db
+        from app.models import SystemSettings
+
+        db_path = tmp_path / 'startup-mail.db'
+        monkeypatch.setattr(TestingConfig, 'SQLALCHEMY_DATABASE_URI', f'sqlite:///{db_path}')
+        # The real startup path this is testing only runs when this is unset;
+        # tests/conftest.py sets it for every other test in the suite.
+        monkeypatch.delenv('SKIP_DB_INIT', raising=False)
+
+        # A prior process's save, with no app currently running and no
+        # settings.set() call in this test — the row is just sitting in the
+        # database, as it would be across a restart.
+        bootstrap = create_app('testing')
+        with bootstrap.app_context():
+            SystemSettings.set_setting('mail_server', 'smtp.stored.example.net',
+                                        value_type='string')
+            _db.session.remove()
+
+        app = create_app('testing')
+        try:
+            assert app.extensions['mail'].server == 'smtp.stored.example.net'
+            with app.app_context():
+                assert app.config['MAIL_SERVER'] == 'smtp.stored.example.net'
+        finally:
+            with app.app_context():
+                _db.session.remove()
+                _db.drop_all()
