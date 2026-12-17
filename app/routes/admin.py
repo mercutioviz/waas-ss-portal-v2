@@ -312,3 +312,55 @@ def storage_reap():
                  details=f'Manual retention sweep affected {affected} pull(s)')
     flash(_('Retention sweep complete: %(n)s pull(s) affected.', n=affected), 'success')
     return redirect(url_for('admin.storage'))
+
+
+# --- Administered settings --------------------------------------------------
+
+@bp.route('/settings')
+@login_required
+@admin_required
+def settings():
+    """Administered settings page.
+
+    This is a stub: the full grouped form (Tasks 8-10) renders every
+    registered setting. For now it exists only so the "send test email"
+    action below has somewhere to redirect to.
+    """
+    return render_template('admin/settings.html')
+
+
+@bp.route('/settings/test-email', methods=['POST'])
+@login_required
+@admin_required
+def settings_test_email():
+    """Send a one-off test message to the signed-in admin's own address.
+
+    Proves the stored SMTP settings actually work without waiting for a real
+    password reset or scheduled report to surface a bad relay. A relay
+    failure here is an operational fact, not a bug in the portal, so it is
+    caught and flashed rather than allowed to 500.
+    """
+    from flask_mail import Message
+    from app import mail
+
+    msg = Message(
+        subject=_('WaaS Self-Service Portal: test email'),
+        recipients=[current_user.email],
+        body=_('This is a test message sent from the portal\'s admin settings '
+               'page to confirm the configured SMTP relay works.'),
+    )
+    try:
+        mail.send(msg)
+    except Exception as exc:
+        flash(_('Could not send test email: %(error)s', error=str(exc)), 'danger')
+    else:
+        flash(_('Test email sent to %(email)s.', email=current_user.email), 'success')
+
+    AuditLog.log(
+        user_id=current_user.id,
+        action='settings_test_email',
+        resource_type='setting',
+        details=f'Sent test email to {current_user.email}',
+        ip_address=request.remote_addr,
+    )
+    return redirect(url_for('admin.settings'))

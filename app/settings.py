@@ -46,6 +46,20 @@ _UNSET = object()
 _TRUE = {'true', '1', 'yes', 'on'}
 _FALSE = {'false', '0', 'no', 'off'}
 
+#: The six `mail_*` keys' Flask-Mail config names. None of them carry a
+#: `config_key` in the registry — they need `apply_mail_config` below, not a
+#: plain `app.config` push, because Flask-Mail 0.10.0 snapshots its config at
+#: `init_app` time and writing `app.config` alone does not change what
+#: `mail.send` uses.
+_MAIL_CONFIG_KEYS = {
+    'mail_server': 'MAIL_SERVER',
+    'mail_port': 'MAIL_PORT',
+    'mail_use_tls': 'MAIL_USE_TLS',
+    'mail_username': 'MAIL_USERNAME',
+    'mail_password': 'MAIL_PASSWORD',
+    'mail_default_sender': 'MAIL_DEFAULT_SENDER',
+}
+
 
 def _resolve_app(app=None):
     """Return a real app object, defaulting to the one in context."""
@@ -74,6 +88,10 @@ def get(key: str) -> Any:
 def set(key: str, value: Any, user_id: int | None = None) -> None:
     """Store a new value for a registered setting and drop the cache.
 
+    Runs the setting's group apply hook, if any, after the cache is cleared
+    so the hook reads the new value rather than a stale cached one. Today
+    only the `mail` group has one — see `apply_mail_config`.
+
     Raises:
         KeyError: if `key` is not in the registry.
     """
@@ -86,6 +104,9 @@ def set(key: str, value: Any, user_id: int | None = None) -> None:
         user_id=user_id,
     )
     clear_cache()
+    hook = _GROUP_APPLY_HOOKS.get(setting.group)
+    if hook is not None:
+        hook(_resolve_app())
 
 
 def clear_cache(app=None) -> None:
@@ -178,3 +199,32 @@ def _coerce(setting: Setting, stored: Any) -> Any:
     if setting.value_type in ('string', 'encrypted'):
         return str(stored)
     return stored
+
+
+def apply_mail_config(app) -> None:
+    """Push the six `mail_*` settings into `app.config` and rebuild Flask-Mail.
+
+    Flask-Mail 0.10.0's `Mail.init_app` reads `app.config['MAIL_*']` once and
+    snapshots the result into `app.extensions['mail']`; nothing re-reads
+    `app.config` after that. So a saved SMTP setting only takes effect if
+    something re-runs `init_app` — which is safe to do, because `init_app` is
+    idempotent: it just rebuilds and overwrites that extensions entry. This is
+    the supported way to apply a mail config change without a restart.
+
+    Called directly for a one-off apply (e.g. at startup, alongside
+    `sync_to_config`) and automatically by `set()` whenever a `mail_*` key is
+    saved, via `_GROUP_APPLY_HOOKS`.
+    """
+    for key, config_key in _MAIL_CONFIG_KEYS.items():
+        app.config[config_key] = get(key)
+
+    from app import mail
+    mail.init_app(app)
+
+
+#: Per-group save-time apply hook, run by `set()` for state that a plain
+#: `app.config` push cannot express. Keyed by `Setting.group`; only `mail`
+#: needs one today.
+_GROUP_APPLY_HOOKS = {
+    'mail': apply_mail_config,
+}

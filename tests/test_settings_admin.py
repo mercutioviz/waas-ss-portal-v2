@@ -5,9 +5,10 @@ pytest-flask (keyed off `app`). Every other fixture here is local, and is
 written to be reusable by the later tasks appended to this file: `user`,
 `account`, `logged_in_admin`.
 
-This file currently covers Task 6: the retention sweeps and the storage page
+This file currently covers Task 6 (the retention sweeps and the storage page
 read their windows from `app.settings` instead of the module constants in
-`app.background_tasks`.
+`app.background_tasks`) and Task 7 (the `mail_*` settings' save-time apply
+hook, and the "send test email" action).
 """
 from datetime import datetime, timedelta
 
@@ -16,7 +17,13 @@ import pytest
 from app import settings
 from app.background_tasks import run_log_pull, run_site_profile_cleanup
 from app.logpull.windows import MODE_SAMPLE
-from app.models import LogPull, SiteProfile, User, WaasAccount
+from app.models import AuditLog, LogPull, SiteProfile, SystemSettings, User, WaasAccount
+
+
+def raises_oserror(*args, **kwargs):
+    """Stands in for `mail.send` to simulate an unreachable SMTP relay,
+    without any real network connection."""
+    raise OSError('Connection refused')
 
 
 @pytest.fixture
@@ -53,6 +60,15 @@ def logged_in_admin(client, admin_user):
     """The test client, authenticated as an admin user."""
     with client.session_transaction() as sess:
         sess['_user_id'] = str(admin_user.id)
+        sess['_fresh'] = True
+    return client
+
+
+@pytest.fixture
+def logged_in_client(client, user):
+    """The test client, authenticated as an ordinary (non-admin) user."""
+    with client.session_transaction() as sess:
+        sess['_user_id'] = str(user.id)
         sess['_fresh'] = True
     return client
 
@@ -178,3 +194,77 @@ class TestComparisonRawExpiryHonoursSettings:
         expected = datetime.utcnow() + timedelta(days=21)
         for pull in unpinned:
             assert abs((pull.raw_expires_at - expected).total_seconds()) < 60
+
+
+class TestMailSettingsApplyHook:
+    """`REGISTRY['mail_*'].apply_mode` is 'reinit': Flask-Mail snapshots its
+    config into `app.extensions['mail']` at `init_app` time, so saving a
+    mail_* setting has to rebuild that extension, not just write app.config."""
+
+    def test_saving_mail_settings_rebuilds_the_mail_state(self, app, db):
+        settings.set('mail_server', 'smtp.example.net')
+        assert app.extensions['mail'].server == 'smtp.example.net'
+        assert app.config['MAIL_SERVER'] == 'smtp.example.net'
+
+    def test_saving_mail_port_is_reflected_in_mail_state(self, app, db):
+        settings.set('mail_port', 2525)
+        assert app.extensions['mail'].port == 2525
+
+    def test_mail_password_is_stored_encrypted(self, app, db):
+        settings.set('mail_password', 'hunter2')
+        row = SystemSettings.query.filter_by(key='mail_password').first()
+        assert 'hunter2' not in row.value
+        # ...but still resolves correctly through the accessor and into the
+        # rebuilt mail state, so the encryption is round-trip-safe.
+        assert settings.get('mail_password') == 'hunter2'
+        assert app.extensions['mail'].password == 'hunter2'
+
+    def test_saving_an_unrelated_setting_does_not_reinit_mail(self, app, db, monkeypatch):
+        calls = []
+        monkeypatch.setattr('app.mail.init_app', lambda a: calls.append(a))
+        settings.set('app_name', 'Lab Portal')
+        assert calls == []
+
+
+class TestTestEmailRoute:
+    """Review Focus 3: a test email against an unreachable relay must flash
+    the failure and re-render the page, not 500."""
+
+    def test_test_email_reports_failure_without_a_500(self, client, db, logged_in_admin,
+                                                        monkeypatch):
+        monkeypatch.setattr('app.mail.send', raises_oserror)
+        resp = client.post('/admin/settings/test-email', follow_redirects=True)
+        assert resp.status_code == 200
+        assert 'Could not send' in resp.get_data(as_text=True)
+
+    def test_test_email_failure_still_writes_an_audit_entry(self, client, db, logged_in_admin,
+                                                              admin_user, monkeypatch):
+        monkeypatch.setattr('app.mail.send', raises_oserror)
+        client.post('/admin/settings/test-email')
+        entry = AuditLog.query.filter_by(action='settings_test_email').first()
+        assert entry is not None
+        assert admin_user.email in entry.details
+
+    def test_test_email_success_flashes_and_sends_to_current_user(
+            self, client, db, logged_in_admin, admin_user, monkeypatch):
+        sent = []
+        monkeypatch.setattr('app.mail.send', lambda msg: sent.append(msg))
+        resp = client.post('/admin/settings/test-email', follow_redirects=True)
+        assert resp.status_code == 200
+        assert 'Test email sent' in resp.get_data(as_text=True)
+        assert len(sent) == 1
+        assert sent[0].recipients == [admin_user.email]
+
+    def test_test_email_requires_admin(self, client, db, logged_in_client, monkeypatch):
+        sent = []
+        monkeypatch.setattr('app.mail.send', lambda msg: sent.append(msg))
+        resp = client.post('/admin/settings/test-email')
+        assert resp.status_code == 302
+        assert sent == []
+
+    def test_test_email_rejects_get(self, client, db, logged_in_admin):
+        assert client.get('/admin/settings/test-email').status_code == 405
+
+    def test_test_email_requires_login(self, client, db):
+        resp = client.post('/admin/settings/test-email')
+        assert resp.status_code == 302

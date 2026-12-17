@@ -1,0 +1,33 @@
+{% extends "base.html" %}
+{% from "macros/page.html" import breadcrumbs %}
+{% block title %}{{ _('Settings') }} — WaaS Portal{% endblock %}
+
+{% block breadcrumbs %}
+{{ breadcrumbs([
+    (_('Dashboard'), url_for('main.dashboard')),
+    (_('Admin'), url_for('admin.index')),
+    (_('Settings'), None)
+]) }}
+{% endblock %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mt-4 mb-3">
+    <h2 class="mb-0"><i class="bi bi-gear"></i> {{ _('Settings') }}</h2>
+</div>
+
+<div class="card">
+    <div class="card-header"><h5 class="mb-0">{{ _('Email (SMTP)') }}</h5></div>
+    <div class="card-body">
+        <p class="text-muted small mb-3">
+            {{ _('The full administered-settings form is on its way. For now, use this '
+                 'to confirm the configured SMTP relay actually works.') }}
+        </p>
+        <form method="post" action="{{ url_for('admin.settings_test_email') }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-outline-primary">
+                <i class="bi bi-envelope"></i> {{ _('Send test email') }}
+            </button>
+        </form>
+    </div>
+</div>
+{% endblock %}
