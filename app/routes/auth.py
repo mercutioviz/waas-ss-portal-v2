@@ -190,8 +190,10 @@ def reset_password(token):
     if request.method == 'POST':
         password = request.form.get('password', '')
         confirm = request.form.get('password_confirm', '')
-        if len(password) < 8:
-            flash(_('Password must be at least 8 characters.'), 'danger')
+        from app import settings
+        min_length = settings.get('password_min_length')
+        if len(password) < min_length:
+            flash(_('Password must be at least %(min_length)s characters.', min_length=min_length), 'danger')
             return render_template('auth/reset_password.html')
         if password != confirm:
             flash(_('Passwords do not match.'), 'danger')

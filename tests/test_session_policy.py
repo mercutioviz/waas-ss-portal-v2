@@ -115,3 +115,23 @@ def test_password_length_validator_does_not_accumulate_across_instances(app, db)
 
         assert validator_counts == [validator_counts[0]] * 3
         assert error_counts == [1, 1, 1]
+
+
+def test_reset_password_enforces_administered_minimum(client, db, user):
+    # The reset-by-email flow does its own `len(password) < N` check
+    # instead of going through a WTForms Length validator, so it needs its
+    # own coverage: a password that would have passed the old hard-coded
+    # `< 8` literal must still be refused once the administered minimum is
+    # raised above it, and the stored password must be left untouched.
+    from itsdangerous import URLSafeTimedSerializer
+    settings.set('password_min_length', 12)
+    token = URLSafeTimedSerializer(client.application.secret_key).dumps(user.id, salt='password-reset')
+    resp = client.post(f'/auth/reset-password/{token}', data={
+        'password': 'short1234',  # 9 characters: under 12, but not under the old literal 8
+        'password_confirm': 'short1234',
+    }, follow_redirects=True)
+    html = resp.get_data(as_text=True)
+    assert 'Password must be at least 12 characters' in html
+    db.session.refresh(user)
+    assert user.check_password('x')
+    assert not user.check_password('short1234')

@@ -90,6 +90,10 @@ msgstr "La contraseña debe tener al menos 8 caracteres"
 msgid "Password must be at least %(min_length)s characters"
 msgstr "La contraseña debe tener al menos %(min_length)s caracteres"
 
+#: app/routes/auth.py:196
+msgid "Password must be at least %(min_length)s characters."
+msgstr "La contraseña debe tener al menos %(min_length)s caracteres."
+
 #: app/forms.py:52 app/forms.py:201 app/templates/auth/login.html:30
 msgid "Enter password"
 msgstr "Ingrese contraseña"
