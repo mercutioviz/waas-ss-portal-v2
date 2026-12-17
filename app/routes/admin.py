@@ -4,7 +4,8 @@ from flask_babel import gettext as _
 from functools import wraps
 from app import db
 from app.models import User, WaasAccount, AuditLog
-from app.forms import UserCreateForm, UserEditForm
+from app.forms import SystemSettingsForm, UserCreateForm, UserEditForm
+from app.settings_registry import GROUPS, REGISTRY
 from app import limiter
 
 bp = Blueprint('admin', __name__, url_prefix='/admin')
@@ -316,17 +317,118 @@ def storage_reap():
 
 # --- Administered settings --------------------------------------------------
 
-@bp.route('/settings')
+def _settings_audit_details(key, old, new):
+    """The audit line for one changed setting.
+
+    An encrypted setting records only that it changed: the whole point of
+    storing it encrypted is that neither the old nor the new value should be
+    readable, and the audit log is readable by every admin on
+    `/admin/audit-log`. Writing the plaintext there would undo the
+    encryption through the back door.
+    """
+    if REGISTRY[key].value_type == 'encrypted':
+        return f'Changed {key} (encrypted; value not recorded)'
+    return f'Changed {key}: {old!r} -> {new!r}'
+
+
+@bp.route('/settings', methods=['GET', 'POST'])
 @login_required
 @admin_required
 def settings():
-    """Administered settings page.
+    """Administered settings page: one card per registry group.
 
-    This is a stub: the full grouped form (Tasks 8-10) renders every
-    registered setting. For now it exists only so the "send test email"
-    action below has somewhere to redirect to.
+    The template renders itself from `REGISTRY`/`GROUPS` rather than naming
+    fields by hand, so a setting added to the registry appears here with no
+    template change and cannot drift out of sync with the form (see
+    "Form-template sync" in CLAUDE.md).
+
+    On POST only what actually changed is written, one `settings.set` and
+    one audit row per key. `changed_values()` is called only after a
+    successful validation: it has no guard of its own, and on a form that
+    failed validation an unparseable integer field reads as `None`, which
+    `settings.set` would happily store.
     """
-    return render_template('admin/settings.html')
+    from app import settings as app_settings
+
+    if request.method == 'POST':
+        form = SystemSettingsForm()
+    else:
+        # `all_effective()` redacts `mail_password` to the REDACTED
+        # sentinel, and WTForms' PasswordField hides its value when
+        # rendering anyway, so neither the real password nor the sentinel
+        # reaches the page. A blank submission means "leave it alone"
+        # (Review Focus 5).
+        form = SystemSettingsForm(data=app_settings.all_effective())
+
+    if form.validate_on_submit():
+        before = app_settings.all_effective()
+        changed = form.changed_values()
+        for key, value in changed.items():
+            app_settings.set(key, value, user_id=current_user.id)
+            AuditLog.log(
+                user_id=current_user.id,
+                action='settings_update',
+                resource_type='setting',
+                details=_settings_audit_details(key, before.get(key), value),
+                ip_address=request.remote_addr,
+            )
+        if changed:
+            flash(_('Saved %(n)s setting(s).', n=len(changed)), 'success')
+        else:
+            flash(_('No changes to save.'), 'info')
+        return redirect(url_for('admin.settings'))
+
+    if request.method == 'POST':
+        flash(_('Nothing was saved — please correct the errors below.'), 'danger')
+
+    return render_template(
+        'admin/settings.html',
+        form=form,
+        groups=GROUPS,
+        registry=REGISTRY,
+    )
+
+
+@bp.route('/settings/reset', methods=['POST'])
+@login_required
+@admin_required
+def settings_reset():
+    """Revert one setting to its registry default by deleting its stored row.
+
+    POST-only with an explicit `csrf_token` field, like the other non-WTForms
+    actions on the storage page. The key arrives in the body rather than the
+    URL because every reset button on the page belongs to one small form
+    outside the main settings form — HTML forms cannot nest, and the button's
+    own `name`/`value` is what names the setting.
+
+    Encrypted settings have no reset: "default" for `mail_password` is
+    whatever `MAIL_PASSWORD` held in the environment at startup, so a reset
+    would silently restore an old environment password instead of clearing
+    anything. The button is not rendered for them and the route refuses the
+    key as well — the template is not the security boundary.
+    """
+    from app import settings as app_settings
+
+    key = request.form.get('key', '')
+    setting = REGISTRY.get(key)
+    if setting is None or setting.value_type == 'encrypted':
+        flash(_('That setting cannot be reset.'), 'danger')
+        return redirect(url_for('admin.settings'))
+
+    old = app_settings.get(key)
+    if not app_settings.unset(key):
+        flash(_('"%(label)s" is already at its default.', label=setting.label), 'info')
+        return redirect(url_for('admin.settings'))
+
+    AuditLog.log(
+        user_id=current_user.id,
+        action='settings_reset',
+        resource_type='setting',
+        details=f'Reset {key} to its default: {old!r} -> {setting.default!r}',
+        ip_address=request.remote_addr,
+    )
+    flash(_('"%(label)s" reset to its default.', label=setting.label), 'success')
+    return redirect(url_for('admin.settings'))
 
 
 #: Bounded well below gunicorn's 120s worker timeout (see CLAUDE.md) so a

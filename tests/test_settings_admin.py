@@ -652,3 +652,257 @@ class TestSystemSettingsFormFormdataSubmission:
         form = SystemSettingsForm(formdata=formdata)
         assert form.validate() is True
         assert form.changed_values() == {}
+
+
+def _post_data(**overrides):
+    """A full settings-page submission, every field at its registry default
+    except the ones named.
+
+    Built through `_formdata_for` so it is shaped exactly like a browser's
+    POST body — string values, unticked checkboxes absent entirely — rather
+    than the typed dict `data=` tests above use."""
+    return _formdata_for(_default_form_data(**overrides))
+
+
+class TestSettingsPageAccess:
+    """Task 10: the page itself. `@login_required` + `@admin_required`, the
+    same pair every other route in `app.routes.admin` carries."""
+
+    def test_settings_page_requires_admin(self, client, db, logged_in_client):
+        assert client.get('/admin/settings').status_code in (302, 403)
+
+    def test_settings_page_requires_login(self, client, db):
+        assert client.get('/admin/settings').status_code == 302
+
+    def test_post_requires_admin_and_persists_nothing(self, client, db, logged_in_client):
+        resp = client.post('/admin/settings', data=_post_data(app_name='Hijacked'))
+        assert resp.status_code == 302
+        assert settings.get('app_name') == REGISTRY['app_name'].default
+
+
+class TestSettingsPageRenders:
+    def test_renders_every_registered_key_as_a_field(self, app, db, logged_in_admin):
+        """The whole point of driving the template from `REGISTRY`: a
+        setting cannot be registered, given a form field by
+        `SystemSettingsForm`, and then silently left off the page."""
+        html = logged_in_admin.get('/admin/settings').get_data(as_text=True)
+        for key in REGISTRY:
+            assert f'name="{key}"' in html, f'{key} is missing from the settings page'
+
+    def test_renders_every_group_heading(self, app, db, logged_in_admin):
+        from app.settings_registry import GROUPS
+
+        html = logged_in_admin.get('/admin/settings').get_data(as_text=True)
+        for _key, label in GROUPS:
+            assert label in html
+
+    def test_shows_the_registry_default_and_an_apply_mode_badge(self, app, db, logged_in_admin):
+        settings.set('session_lifetime_minutes', 120)
+        html = logged_in_admin.get('/admin/settings').get_data(as_text=True)
+        # The stored value is in the field...
+        assert 'value="120"' in html
+        # ...and the default it would fall back to is still shown.
+        assert '<code>480</code>' in html
+        assert 'Takes effect on save' in html
+
+    def test_keeps_the_send_test_email_action(self, app, db, logged_in_admin):
+        """The Task 7 stub this page replaced hosted the test-email button,
+        and its route is still live and tested."""
+        html = logged_in_admin.get('/admin/settings').get_data(as_text=True)
+        assert '/admin/settings/test-email' in html
+        assert 'Send test email' in html
+
+    def test_does_not_render_the_stored_mail_password(self, app, db, logged_in_admin):
+        settings.set('mail_password', 'hunter2-not-in-html')
+        html = logged_in_admin.get('/admin/settings').get_data(as_text=True)
+        assert 'hunter2-not-in-html' not in html
+
+    def test_page_renders_with_an_orphan_row_present(self, app, db, logged_in_admin):
+        """Review Focus 4, at the page level: a row left behind by a release
+        that retired its setting is not in `REGISTRY`, so nothing on this
+        page should go looking for it."""
+        SystemSettings.set_setting('retired_setting', 'x', value_type='string')
+        assert logged_in_admin.get('/admin/settings').status_code == 200
+
+    def test_navigation_links_to_the_settings_page(self, app, db, logged_in_admin):
+        """Both entries added in `base.html`: the Admin dropdown and the
+        command palette."""
+        html = logged_in_admin.get('/admin/', follow_redirects=True).get_data(as_text=True)
+        assert html.count('/admin/settings') >= 2
+
+
+class TestSettingsPageSave:
+    def test_post_persists_a_changed_value(self, app, db, logged_in_admin):
+        logged_in_admin.post('/admin/settings',
+                             data=_post_data(session_lifetime_minutes=120))
+        assert settings.get('session_lifetime_minutes') == 120
+
+    def test_post_leaves_unchanged_keys_unstored(self, app, db, logged_in_admin):
+        """Only what changed is written: a submission that moves one field
+        must not materialise twenty-one rows pinning every other setting to
+        today's default."""
+        logged_in_admin.post('/admin/settings',
+                             data=_post_data(session_lifetime_minutes=120))
+        stored = {row.key for row in SystemSettings.query.all()}
+        assert stored == {'session_lifetime_minutes'}
+
+    def test_post_writes_one_audit_entry_per_changed_key(self, app, db, logged_in_admin):
+        logged_in_admin.post('/admin/settings', data=_post_data(
+            session_lifetime_minutes=120, app_name='Lab Portal',
+        ))
+        entries = AuditLog.query.filter_by(action='settings_update').all()
+        assert len(entries) == 2
+        assert {e.resource_type for e in entries} == {'setting'}
+        joined = ' '.join(e.details for e in entries)
+        assert 'session_lifetime_minutes' in joined
+        assert '480' in joined and '120' in joined
+        assert 'app_name' in joined and 'Lab Portal' in joined
+
+    def test_post_with_no_changes_writes_no_audit_entries(self, app, db, logged_in_admin):
+        logged_in_admin.post('/admin/settings', data=_post_data())
+        assert AuditLog.query.filter_by(action='settings_update').count() == 0
+
+    def test_audit_entry_redacts_encrypted_values(self, app, db, logged_in_admin):
+        secret = 'sup3rsecret-smtp-password'
+        logged_in_admin.post('/admin/settings', data=_post_data(mail_password=secret))
+
+        assert settings.get('mail_password') == secret
+        entry = AuditLog.query.filter_by(action='settings_update').one()
+        assert 'mail_password' in entry.details
+        for row in AuditLog.query.all():
+            assert secret not in (row.details or '')
+
+    def test_saving_a_mail_setting_reinitialises_flask_mail(self, app, db, logged_in_admin):
+        """`apply_mode='reinit'` runs through `settings.set`'s group hook, so
+        the page's own badge ("takes effect on save") is true for mail too."""
+        logged_in_admin.post('/admin/settings',
+                             data=_post_data(mail_server='smtp.saved.example.net'))
+        assert app.extensions['mail'].server == 'smtp.saved.example.net'
+
+    def test_successful_post_redirects(self, app, db, logged_in_admin):
+        resp = logged_in_admin.post('/admin/settings',
+                                    data=_post_data(app_name='Lab Portal'))
+        assert resp.status_code == 302
+
+    def test_invalid_submission_rerenders_without_persisting(self, app, db, logged_in_admin):
+        """An invalid submission must not reach `changed_values()` at all:
+        it has no guard of its own, and an unparseable field reads as
+        `None` there, which `settings.set` would store happily."""
+        resp = logged_in_admin.post('/admin/settings', data=_post_data(
+            session_lifetime_minutes=30, session_warning_minutes=30,
+            app_name='Should Not Persist',
+        ))
+        assert resp.status_code == 200
+        assert settings.get('app_name') == REGISTRY['app_name'].default
+        assert settings.get('session_lifetime_minutes') == 480
+        assert SystemSettings.query.count() == 0
+        assert AuditLog.query.filter_by(action='settings_update').count() == 0
+
+    def test_unparseable_integer_persists_nothing(self, app, db, logged_in_admin):
+        """The same guard from the other direction: a non-numeric integer
+        field is exactly the case where `changed_values()` would hand
+        `settings.set` a `None`."""
+        resp = logged_in_admin.post('/admin/settings',
+                                    data=_post_data(session_lifetime_minutes='not-a-number'))
+        assert resp.status_code == 200
+        assert settings.get('session_lifetime_minutes') == 480
+        assert SystemSettings.query.count() == 0
+
+
+class TestSettingsReset:
+    """The per-setting reset control, and the `settings.unset` accessor
+    behind it."""
+
+    def test_reset_reverts_to_the_registry_default(self, app, db, logged_in_admin):
+        settings.set('session_lifetime_minutes', 120)
+        assert settings.get('session_lifetime_minutes') == 120
+
+        logged_in_admin.post('/admin/settings/reset',
+                             data={'key': 'session_lifetime_minutes'})
+
+        assert settings.get('session_lifetime_minutes') == 480
+
+    def test_reset_deletes_the_row_rather_than_storing_the_default(self, app, db,
+                                                                    logged_in_admin):
+        """A stored default stops tracking the registry: a later release
+        that changed the default would leave this deployment pinned to the
+        old one."""
+        settings.set('session_lifetime_minutes', 120)
+        logged_in_admin.post('/admin/settings/reset',
+                             data={'key': 'session_lifetime_minutes'})
+        assert SystemSettings.query.filter_by(key='session_lifetime_minutes').first() is None
+
+    def test_reset_writes_an_audit_entry(self, app, db, logged_in_admin):
+        settings.set('app_name', 'Lab Portal')
+        logged_in_admin.post('/admin/settings/reset', data={'key': 'app_name'})
+
+        entry = AuditLog.query.filter_by(action='settings_reset').one()
+        assert entry.resource_type == 'setting'
+        assert 'app_name' in entry.details
+        assert 'Lab Portal' in entry.details
+
+    def test_reset_runs_the_group_apply_hook(self, app, db, logged_in_admin):
+        """`unset` mirrors `set`: reverting a mail setting has to rebuild
+        `app.extensions['mail']` too, or the revert is invisible to
+        Flask-Mail until the next restart."""
+        settings.set('mail_server', 'smtp.example.net')
+        assert app.extensions['mail'].server == 'smtp.example.net'
+
+        logged_in_admin.post('/admin/settings/reset', data={'key': 'mail_server'})
+
+        assert app.extensions['mail'].server == REGISTRY['mail_server'].default
+
+    def test_reset_of_an_unstored_setting_is_a_no_op(self, app, db, logged_in_admin):
+        resp = logged_in_admin.post('/admin/settings/reset', data={'key': 'app_name'},
+                                    follow_redirects=True)
+        assert resp.status_code == 200
+        assert AuditLog.query.filter_by(action='settings_reset').count() == 0
+        assert settings.get('app_name') == REGISTRY['app_name'].default
+
+    def test_reset_refuses_an_encrypted_setting(self, app, db, logged_in_admin):
+        """"Default" for `mail_password` is whatever `MAIL_PASSWORD` held in
+        the environment, so a reset would silently restore an old password
+        rather than clear anything (Task 2's review ruled that out). The
+        button is not rendered and the route refuses the key."""
+        settings.set('mail_password', 'hunter2')
+        logged_in_admin.post('/admin/settings/reset', data={'key': 'mail_password'})
+
+        assert settings.get('mail_password') == 'hunter2'
+        assert AuditLog.query.filter_by(action='settings_reset').count() == 0
+
+    def test_no_reset_button_is_rendered_for_an_encrypted_setting(self, app, db,
+                                                                   logged_in_admin):
+        html = logged_in_admin.get('/admin/settings').get_data(as_text=True)
+        assert 'value="app_name"' in html
+        assert 'value="mail_password"' not in html
+
+    def test_reset_refuses_an_unknown_key(self, app, db, logged_in_admin):
+        SystemSettings.set_setting('retired_setting', 'x', value_type='string')
+        logged_in_admin.post('/admin/settings/reset', data={'key': 'retired_setting'})
+
+        assert SystemSettings.query.filter_by(key='retired_setting').first() is not None
+        assert AuditLog.query.filter_by(action='settings_reset').count() == 0
+
+    def test_reset_rejects_get(self, app, db, logged_in_admin):
+        assert logged_in_admin.get('/admin/settings/reset').status_code == 405
+
+    def test_reset_requires_admin(self, app, db, logged_in_client):
+        settings.set('app_name', 'Lab Portal')
+        resp = logged_in_client.post('/admin/settings/reset', data={'key': 'app_name'})
+        assert resp.status_code == 302
+        assert settings.get('app_name') == 'Lab Portal'
+
+
+class TestSettingsUnsetAccessor:
+    """`settings.unset` directly — the route tests above cover it through
+    HTTP, these pin the accessor's own contract."""
+
+    def test_unset_reports_whether_a_row_was_removed(self, app, db):
+        assert settings.unset('app_name') is False
+        settings.set('app_name', 'Lab Portal')
+        assert settings.unset('app_name') is True
+        assert settings.get('app_name') == REGISTRY['app_name'].default
+
+    def test_unset_raises_on_an_unknown_key(self, app, db):
+        with pytest.raises(KeyError):
+            settings.unset('no_such_setting')

@@ -21,6 +21,7 @@ from typing import Any
 
 from flask import current_app
 
+from app import db
 from app.models import REDACTED, SystemSettings
 from app.settings_registry import REGISTRY, Setting
 
@@ -107,6 +108,44 @@ def set(key: str, value: Any, user_id: int | None = None) -> None:
     hook = _GROUP_APPLY_HOOKS.get(setting.group)
     if hook is not None:
         hook(_resolve_app())
+
+
+def unset(key: str) -> bool:
+    """Delete the stored row for a registered setting, reverting it to the
+    registry default.
+
+    The inverse of `set()`, and deliberately the same shape: the cache is
+    dropped and the setting's group apply hook runs afterwards, so reverting
+    `mail_server` rebuilds `app.extensions['mail']` exactly as saving it
+    does. Without the hook a reset would be invisible to Flask-Mail until
+    the next restart (see `apply_mail_config`), which is the same bug in the
+    opposite direction.
+
+    Deleting the row rather than writing the default into it is what makes
+    the revert durable: a stored default would stop tracking the registry,
+    so a later release that changed the default would leave this deployment
+    pinned to the old one with nothing to show for it.
+
+    Returns:
+        True if a stored row was removed, False if the setting was already
+        unstored (in which case nothing changed and there is nothing to
+        audit).
+
+    Raises:
+        KeyError: if `key` is not in the registry.
+    """
+    setting = REGISTRY[key]
+    row = SystemSettings.query.filter_by(key=key).first()
+    if row is None:
+        return False
+
+    db.session.delete(row)
+    db.session.commit()
+    clear_cache()
+    hook = _GROUP_APPLY_HOOKS.get(setting.group)
+    if hook is not None:
+        hook(_resolve_app())
+    return True
 
 
 def clear_cache(app=None) -> None:

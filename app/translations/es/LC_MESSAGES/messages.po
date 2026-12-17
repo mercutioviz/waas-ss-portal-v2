@@ -3958,6 +3958,92 @@ msgstr "modificados"
 msgid "removed"
 msgstr "eliminados"
 
+#: app/routes/admin.py:376
+msgid "Saved %(n)s setting(s)."
+msgstr "Se guardaron %(n)s ajuste(s)."
+
+#: app/routes/admin.py:378
+msgid "No changes to save."
+msgstr "No hay cambios que guardar."
+
+#: app/routes/admin.py:382
+msgid "Nothing was saved — please correct the errors below."
+msgstr "No se guardó nada: corrija los errores que aparecen abajo."
+
+#: app/routes/admin.py:415
+msgid "That setting cannot be reset."
+msgstr "Ese ajuste no se puede restablecer."
+
+#: app/routes/admin.py:420
+msgid "\"%(label)s\" is already at its default."
+msgstr "«%(label)s» ya tiene su valor predeterminado."
+
+#: app/routes/admin.py:430
+msgid "\"%(label)s\" reset to its default."
+msgstr "«%(label)s» se restableció a su valor predeterminado."
+
+#: app/templates/admin/settings.html:23
+msgid "enabled"
+msgstr "activado"
+
+#: app/templates/admin/settings.html:23
+msgid "disabled"
+msgstr "desactivado"
+
+#: app/templates/admin/settings.html:25
+msgid "(empty)"
+msgstr "(vacío)"
+
+#: app/templates/admin/settings.html:33
+msgid "Restart required"
+msgstr "Requiere reinicio"
+
+#: app/templates/admin/settings.html:38
+msgid "Takes effect on save"
+msgstr "Se aplica al guardar"
+
+#: app/templates/admin/settings.html:49
+msgid ""
+"These values are stored in the database and override the ones the service "
+"starts with. Each field shows the default it falls back to; Reset deletes "
+"the stored value rather than writing the default into it, so the setting "
+"keeps tracking the default if a later release changes it."
+msgstr ""
+"Estos valores se guardan en la base de datos y reemplazan los que el "
+"servicio usa al iniciarse. Cada campo muestra el valor predeterminado al que "
+"vuelve; Restablecer elimina el valor guardado en lugar de escribir el "
+"predeterminado, de modo que el ajuste sigue el predeterminado si una versión "
+"posterior lo cambia."
+
+#: app/templates/admin/settings.html:76
+msgid "Reset to default"
+msgstr "Restablecer al valor predeterminado"
+
+#: app/templates/admin/settings.html:77
+msgid "Reset"
+msgstr "Restablecer"
+
+#: app/templates/admin/settings.html:93
+msgid "Leave empty to keep the current value"
+msgstr "Déjelo vacío para conservar el valor actual"
+
+#: app/templates/admin/settings.html:105
+msgid "Default:"
+msgstr "Predeterminado:"
+
+#: app/templates/admin/settings.html:108
+msgid "Range: %(min)s–%(max)s"
+msgstr "Intervalo: %(min)s–%(max)s"
+
+#: app/templates/admin/settings.html:121
+msgid "Sends a message to your own address using the saved settings above."
+msgstr ""
+"Envía un mensaje a su propia dirección usando los ajustes guardados arriba."
+
+#: app/templates/admin/settings.html:136
+msgid "Reset this setting to its default?"
+msgstr "¿Restablecer este ajuste a su valor predeterminado?"
+
 #~ msgid "Update Security Config"
 #~ msgstr "Actualizar configuración de seguridad"
 

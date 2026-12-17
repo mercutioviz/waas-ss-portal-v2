@@ -255,6 +255,7 @@
                             <li><a class="dropdown-item" href="{{ url_for('admin.index') }}"><i class="bi bi-speedometer"></i> {{ _('Admin Dashboard') }}</a></li>
                             <li><a class="dropdown-item" href="{{ url_for('admin.list_users') }}"><i class="bi bi-people"></i> {{ _('Users') }}</a></li>
                             <li><a class="dropdown-item" href="{{ url_for('admin.audit_log') }}"><i class="bi bi-clipboard-data"></i> {{ _('Audit Log') }}</a></li>
+                            <li><a class="dropdown-item" href="{{ url_for('admin.settings') }}"><i class="bi bi-sliders"></i> {{ _('Settings') }}</a></li>
                         </ul>
                     </li>
                     {% endif %}
@@ -403,6 +404,7 @@
         ,{title: {{ _('Users')|tojson }}, url: {{ url_for('admin.list_users')|tojson }}, icon: 'people'}
         ,{title: {{ _('Audit log')|tojson }}, url: {{ url_for('admin.audit_log')|tojson }}, icon: 'clipboard-data'}
         ,{title: {{ _('Storage')|tojson }}, url: {{ url_for('admin.storage')|tojson }}, icon: 'hdd'}
+        ,{title: {{ _('Settings')|tojson }}, url: {{ url_for('admin.settings')|tojson }}, icon: 'sliders'}
         {% endif %}
     ];
     </script>
