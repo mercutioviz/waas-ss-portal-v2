@@ -66,8 +66,29 @@ function makeFetchStub() {
 }
 
 /**
+ * A fake clock: app.js's session-timeout block touches `Date` only via
+ * `Date.now()` (at two call sites, both inside this block), so a plain
+ * object with a `.now()` method is a safe stand-in for the whole global --
+ * no `new Date()` anywhere in the code under test. `advance()` lets a test
+ * move time forward without any real waiting, so the 60-second throttle can
+ * be driven past its boundary deterministically.
+ */
+function makeDateStub(start) {
+  // Starts well past one throttle window: app.js initializes
+  // lastKeepaliveSentAt to 0, so starting the clock at 0 too would make the
+  // very first activity event look like it arrived inside the throttle
+  // window and get silently swallowed, before any test gets to assert
+  // anything.
+  let now = start != null ? start : 10 * 60 * 1000;
+  return {
+    Date: { now: () => now },
+    advance(ms) { now += ms; },
+  };
+}
+
+/**
  * Build an authenticated page and load app.js against it, with setTimeout,
- * clearTimeout and fetch all stubbed for inspection.
+ * clearTimeout, fetch and Date.now all stubbed for inspection and control.
  * @param {object} attrs - extra attributes for <body> (the two session-data
  *   ones under test); 'data-authenticated' is always 'true'.
  */
@@ -78,11 +99,13 @@ function setup(attrs) {
 
   const timers = makeTimerStub();
   const fetchStub = makeFetchStub();
+  const dateStub = makeDateStub();
   const sandbox = loadScript(doc, 'app/static/js/app.js', {
     bootstrap: makeBootstrap(),
     setTimeout: timers.setTimeout,
     clearTimeout: timers.clearTimeout,
     fetch: fetchStub.fetch,
+    Date: dateStub.Date,
   });
 
   return {
@@ -90,6 +113,7 @@ function setup(attrs) {
     sandbox,
     scheduled: timers.scheduled,
     fetchCalls: fetchStub.calls,
+    advanceClock: dateStub.advance,
     delays: () => timers.scheduled.map(r => r.delay).sort((a, b) => a - b),
   };
 }
@@ -133,6 +157,40 @@ test('activity sends at most one keepalive per 60s', () => {
     'ten mousemoves within the same instant must collapse to one keepalive call');
   assert.strictEqual(ctx.fetchCalls[0].url, '/auth/keepalive');
   assert.strictEqual(ctx.fetchCalls[0].opts.method, 'POST');
+});
+
+test('activity 59 seconds later still does not send a second keepalive', () => {
+  // Distinguishes a real 60-second throttle from "send once per page load,
+  // never again" -- the latter would silently reintroduce the defect this
+  // task exists to fix (a continuously-used tab still dies at the lifetime
+  // boundary because the server was only ever told once).
+  const ctx = setup({
+    'data-session-lifetime-minutes': '480',
+    'data-session-warning-minutes': '2',
+  });
+  ctx.doc.dispatch('mousemove');
+  assert.strictEqual(ctx.fetchCalls.length, 1, 'precondition: the first move sends one keepalive');
+
+  ctx.advanceClock(59 * 1000);
+  ctx.doc.dispatch('mousemove');
+
+  assert.strictEqual(ctx.fetchCalls.length, 1,
+    'a second move inside the 60s window must not send another keepalive');
+});
+
+test('activity past the 60-second throttle sends a second keepalive', () => {
+  const ctx = setup({
+    'data-session-lifetime-minutes': '480',
+    'data-session-warning-minutes': '2',
+  });
+  ctx.doc.dispatch('mousemove');
+  assert.strictEqual(ctx.fetchCalls.length, 1, 'precondition: the first move sends one keepalive');
+
+  ctx.advanceClock(60 * 1000);
+  ctx.doc.dispatch('mousemove');
+
+  assert.strictEqual(ctx.fetchCalls.length, 2,
+    'activity after the throttle window elapses must release a second keepalive');
 });
 
 test('activity still resets the local warning timer', () => {
