@@ -278,7 +278,8 @@ git commit -m "Push config-backed settings into app.config each request"
 
 **Interfaces:**
 - Produces: `<body>` carries `data-session-lifetime-minutes` and `data-session-warning-minutes` when authenticated. `app.js` reads both; no `WARNING_MS` / `LOGOUT_MS` literals remain.
-- Consumes: Task 2's `settings.get`, injected via a context processor added in Task 8.
+- Produces: the existing `inject_version` context processor (`app/__init__.py:262-268`) also returns `session_lifetime_minutes` and `session_warning_minutes`. Task 8 extends the same dict with `app_name` rather than adding a second processor.
+- Consumes: Task 2's `settings.get`.
 
 Behaviour changes in `app.js`: timers computed from the attributes; the activity listener calls a keepalive throttled to at most once per 60 seconds (currently it only resets local timers); the "Continue Session" button keeps its existing unthrottled `keepAlive`.
 
@@ -314,7 +315,7 @@ Expected: FAIL — attributes absent, literals present.
 
 - [ ] **Step 3: Implement the injection and the JS changes**
 
-In `base.html:18`, add the two attributes inside the existing `{% if current_user.is_authenticated %}` block. In `app.js`, replace the two constants with values parsed from `document.body.dataset`, and add the 60-second throttle around a `keepAlive()` call in the activity listener.
+Extend `inject_version` (`app/__init__.py:262-268`) to add the two values to the dict it already returns. In `base.html:18`, add the two attributes inside the existing `{% if current_user.is_authenticated %}` block. In `app.js`, replace the two constants with values parsed from `document.body.dataset`, and add the 60-second throttle around a `keepAlive()` call in the activity listener.
 
 - [ ] **Step 4: Run both suites to verify they pass**
 
