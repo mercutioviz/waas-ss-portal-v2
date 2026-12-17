@@ -140,3 +140,41 @@ class TestStoragePageHonoursSettings:
         settings.set('log_pull_result_retention_days', 45)
         resp = client.get('/admin/storage')
         assert '45' in resp.get_data(as_text=True)
+
+
+class TestComparisonRawExpiryHonoursSettings:
+    def test_comparison_window_raw_expiry_honours_the_setting(self, app, db, user, account):
+        """`arm()` -> `_child()` in app.traffic_comparison, not a function in
+        app.background_tasks — the retention constant it used to read lives
+        there, but the reader is this module."""
+        from app.logpull.compare import plan_comparison
+        from app.traffic_comparison import DEFAULT_DURATION, arm, preflight
+
+        # The registry default is 14; pick something unmistakably different.
+        settings.set('comparison_raw_retention_days', 21)
+
+        class _FakeSource:
+            def count(self, window):
+                return 1000
+
+        change_at = 1_791_300_000
+        now = datetime.utcfromtimestamp(change_at + 10 * 3600)
+
+        plan = plan_comparison(change_at, DEFAULT_DURATION, guard=180,
+                               control_days=1, now=int(now.timestamp()),
+                               allow_future=True)
+        counts = preflight(_FakeSource(), plan, app.instance_path,
+                           now=int(now.timestamp()))['windows']
+
+        comparison = arm(
+            user.id, account, app_id='app-1.example.com',
+            app_name='app-1.example.com', change_at=change_at,
+            duration=DEFAULT_DURATION, guard=180, control_days=1,
+            counts=counts, now=int(now.timestamp()),
+        )
+
+        unpinned = [pull for pull in comparison.windows if not pull.pinned]
+        assert unpinned
+        expected = datetime.utcnow() + timedelta(days=21)
+        for pull in unpinned:
+            assert abs((pull.raw_expires_at - expected).total_seconds()) < 60
