@@ -301,6 +301,28 @@ def create_app(config_name='default'):
                 session['current_account_id'] = account.id
         g.current_account = account
 
+    # Push administered settings into app.config before anything else this
+    # request touches it (a WaasClient built further down reads
+    # WAAS_API_TIMEOUT at construction). Runs every request rather than only
+    # after a save so a change made from another worker process is picked up
+    # here too, not just in the process that handled the save.
+    @app.before_request
+    def sync_administered_settings():
+        if request.endpoint == 'static':
+            return
+        from sqlalchemy.exc import SQLAlchemyError
+
+        from app import settings
+        try:
+            settings.sync_to_config(app)
+        except SQLAlchemyError:
+            # The settings table may not exist yet (migrations not run) or
+            # the DB may be briefly unreachable. Falling back to whatever
+            # app.config already holds beats taking down every request over
+            # a feature that is meant to be a convenience, not a dependency.
+            app.logger.warning(
+                'Could not sync administered settings for this request', exc_info=True)
+
     # Keep every self-referential redirect on the hostname the browser used.
     #
     # The WaaS edge rewrites Host, so an absolute Location built from it names
@@ -450,6 +472,16 @@ def create_app(config_name='default'):
                     value_type='string',
                     user_id=None
                 )
+
+            # Seed app.config with administered settings now, so a WaasClient
+            # built outside a request (a scheduler job) sees them without
+            # waiting for the first request's before_request hook, below, to
+            # run. Placed inside this guard, not after it: it depends on the
+            # system_settings table existing, which under SKIP_DB_INIT (tests,
+            # `flask db upgrade`) it does not yet — the before_request hook
+            # covers every real request regardless.
+            from app import settings
+            settings.sync_to_config(app)
 
     # Start scheduler (avoid double-start in debug reloader; skip under pytest)
     if (not app.debug or os.environ.get('WERKZEUG_RUN_MAIN') == 'true') \

@@ -1,9 +1,12 @@
 """Tests for the `encrypted` value type on SystemSettings and the accessor."""
+from datetime import timedelta
+
 import pytest
 
 from app import create_app, settings
 from app.models import SystemSettings, User, REDACTED
 from app.settings_registry import REGISTRY
+from app.waas_client import WaasClient
 
 
 def test_encrypted_setting_round_trips(app, db):
@@ -144,3 +147,36 @@ def test_cache_is_isolated_between_app_instances(app, db, tmp_path):
         finally:
             db.session.remove()
             db.drop_all()
+
+
+def test_sync_applies_session_lifetime_as_timedelta(app, db):
+    with app.app_context():
+        settings.set('session_lifetime_minutes', 90)
+        settings.sync_to_config(app)
+        assert app.config['PERMANENT_SESSION_LIFETIME'] == timedelta(minutes=90)
+
+
+def test_sync_applies_remember_cookie_duration(app, db):
+    with app.app_context():
+        settings.set('remember_cookie_days', 3)
+        settings.sync_to_config(app)
+        assert app.config['REMEMBER_COOKIE_DURATION'] == timedelta(days=3)
+
+
+def test_waas_client_picks_up_the_administered_timeout(app, db, monkeypatch):
+    # The case an earlier draft got wrong: written to the DB, never read.
+    with app.app_context():
+        settings.set('waas_api_timeout', 55)
+        settings.sync_to_config(app)
+        client = WaasClient(api_key='k')
+        assert client.default_timeout == 55
+
+
+def test_hook_runs_on_a_request(client, db):
+    # Drive it through a real request rather than calling sync directly.
+    app = client.application
+    with app.app_context():
+        settings.set('session_lifetime_minutes', 123)
+    resp = client.get('/auth/login')
+    assert resp.status_code == 200
+    assert app.config['PERMANENT_SESSION_LIFETIME'] == timedelta(minutes=123)

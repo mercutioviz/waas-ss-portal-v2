@@ -16,6 +16,7 @@ Unknown keys raise `KeyError` on both read and write. A typo should fail
 loudly rather than return `None` forever.
 """
 import logging
+from datetime import timedelta
 from typing import Any
 
 from flask import current_app
@@ -24,6 +25,18 @@ from app.models import REDACTED, SystemSettings
 from app.settings_registry import REGISTRY, Setting
 
 logger = logging.getLogger(__name__)
+
+#: Keys whose effective value is stored in human units but whose config_key
+#: needs a `timedelta`, and the unit to build it with. Flask reads a bare int
+#: `PERMANENT_SESSION_LIFETIME` as *seconds* (pushing 480 would silently give
+#: an eight-minute session instead of eight hours), and Flask-Login raises on
+#: a bare int `REMEMBER_COOKIE_DURATION`. See `Setting.config_key`'s
+#: docstring in `app.settings_registry` for the full explanation. Every other
+#: config_key-backed setting is pushed as-is.
+_TIMEDELTA_UNITS = {
+    'session_lifetime_minutes': 'minutes',
+    'remember_cookie_days': 'days',
+}
 
 _CACHE_EXTENSION = 'settings_cache'
 
@@ -78,6 +91,26 @@ def set(key: str, value: Any, user_id: int | None = None) -> None:
 def clear_cache(app=None) -> None:
     """Forget every cached value for `app` (the app in context by default)."""
     _resolve_app(app).extensions.pop(_CACHE_EXTENSION, None)
+
+
+def sync_to_config(app) -> None:
+    """Push every `config_key`-backed setting's effective value into `app.config`.
+
+    Must be called inside an app context for `app` — it goes through `get`,
+    which reads `current_app`. Called once at the end of `create_app` (so a
+    `WaasClient` built outside a request, e.g. a scheduler job, sees
+    administered values) and again on every request via a `before_request`
+    hook, so a change saved on the settings page takes effect on the next
+    request rather than waiting for a restart.
+    """
+    for key, setting in REGISTRY.items():
+        if setting.config_key is None:
+            continue
+        value = get(key)
+        unit = _TIMEDELTA_UNITS.get(key)
+        if unit is not None:
+            value = timedelta(**{unit: value})
+        app.config[setting.config_key] = value
 
 
 def all_effective() -> dict[str, Any]:
