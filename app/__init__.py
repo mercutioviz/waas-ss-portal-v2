@@ -25,6 +25,47 @@ mail = Mail()
 scheduler = APScheduler()
 socketio = SocketIO()
 
+# Set by gunicorn.conf.py, which the arbiter loads before it preloads the app.
+SCHEDULER_DEFER_ENV = 'WAAS_SCHEDULER_DEFERRED'
+
+
+def scheduler_start_is_deferred():
+    """True when this process must register jobs but not start the scheduler.
+
+    Under gunicorn, ``preload_app = True`` means ``create_app()`` runs in the
+    *arbiter*, before fork. The gevent worker class monkey-patches threading
+    before that, so APScheduler's background thread is really a greenlet --
+    and greenlets live in process memory, so ``fork()`` hands the worker a
+    live copy. Starting here would leave a running scheduler in both
+    processes and fire every job twice.
+
+    Only an explicit "1" defers: a stray value must not leave a deployment
+    with no scheduler at all, which is the quieter and worse failure.
+    """
+    return os.environ.get(SCHEDULER_DEFER_ENV) == '1'
+
+
+def start_scheduler_in_worker():
+    """Start the scheduler that ``create_app()`` registered.
+
+    Returns True if this call started it, False if there was nothing to do.
+
+    Called from gunicorn's ``post_worker_init`` hook. That hook, not
+    ``post_fork``: gunicorn runs ``post_fork`` before
+    ``GeventWorker.init_process()`` calls ``hub.reinit()``, so a greenlet
+    spawned there would bind to the stale pre-fork hub.
+
+    A no-op when there is nothing to start, so it can't break worker boot.
+    """
+    if getattr(scheduler, 'app', None) is None:
+        # create_app() skipped the scheduler block (TESTING, or the debug
+        # reloader's first process). Nothing was registered.
+        return False
+    if scheduler.running:
+        return False
+    scheduler.start()
+    return True
+
 
 def get_locale():
     """Select locale: user preference → session → Accept-Language header → default."""
@@ -468,6 +509,16 @@ def create_app(config_name='default'):
         def _run_due_comparisons_job():
             run_due_comparisons(app)
 
-        scheduler.start()
+        # Jobs are registered above in whichever process runs create_app().
+        # Starting them is a separate decision: under gunicorn that process is
+        # the arbiter, and a scheduler started here is forked into the worker
+        # as well, so every job runs twice. See scheduler_start_is_deferred().
+        if scheduler_start_is_deferred():
+            app.logger.info(
+                'Scheduler jobs registered; start deferred to the gunicorn '
+                'worker (post_worker_init)'
+            )
+        else:
+            scheduler.start()
 
     return app
