@@ -44,11 +44,24 @@ class Setting:
         help_text: One or two sentences saying what the value does.
         group: Which card the field renders in; a key from `GROUPS`.
         config_key: Flask config key this setting backs, if any. Every entry
-            carrying one is pushed into `app.config` by `settings.sync_to_config`.
+            carrying one is pushed into `app.config` by `settings.sync_to_config`,
+            which is also responsible for converting the value to the unit the
+            config key expects. Two of them are not direct pushes:
+            `session_lifetime_minutes` and `remember_cookie_days` are stored as
+            minutes and days but `PERMANENT_SESSION_LIFETIME` and
+            `REMEMBER_COOKIE_DURATION` need a `timedelta`. Flask turns a bare
+            int lifetime into *seconds* — pushing 480 would silently give an
+            eight-minute session — and Flask-Login raises on a bare int
+            duration. The remaining three (`WAAS_API_TIMEOUT`,
+            `WAAS_API_RETRY_TOTAL`, `PUBLIC_BASE_URL`) are pushed as they are.
         minimum: Inclusive lower bound for numeric settings.
         maximum: Inclusive upper bound for numeric settings.
-        apply_mode: How a change takes effect — 'live', 'reinit' or 'restart'.
-            Everything in Tier A is 'live'; the page badges the others.
+        apply_mode: How a change takes effect — 'live' (the new value is read
+            on the next use), 'reinit' (an apply hook rebuilds extension state
+            at save time) or 'restart' (the service must be restarted).
+            Nothing in Tier A is 'restart'; the `mail_*` settings are 'reinit'
+            because Flask-Mail snapshots its config at `init_app`, so saving
+            them has to rebuild `app.extensions['mail']`.
     """
 
     key: str
@@ -86,7 +99,7 @@ _SETTINGS: list[Setting] = [
             'cannot disagree. Activity in an open tab extends the session.'
         ),
         group='session',
-        config_key='PERMANENT_SESSION_LIFETIME',
+        config_key='PERMANENT_SESSION_LIFETIME',  # sync converts: timedelta(minutes=value)
         minimum=5,
         maximum=10080,
     ),
@@ -113,7 +126,7 @@ _SETTINGS: list[Setting] = [
             'browser restarts. Previously the Flask-Login default of 365 days.'
         ),
         group='session',
-        config_key='REMEMBER_COOKIE_DURATION',
+        config_key='REMEMBER_COOKIE_DURATION',  # sync converts: timedelta(days=value)
         minimum=1,
         maximum=90,
     ),
@@ -231,6 +244,7 @@ _SETTINGS: list[Setting] = [
         label='SMTP server',
         help_text='Hostname of the relay used for password resets and scheduled reports.',
         group='mail',
+        apply_mode='reinit',
     ),
     Setting(
         key='mail_port',
@@ -239,6 +253,7 @@ _SETTINGS: list[Setting] = [
         label='SMTP port',
         help_text='Usually 587 for STARTTLS or 25 for an unauthenticated local relay.',
         group='mail',
+        apply_mode='reinit',
         minimum=1,
         maximum=65535,
     ),
@@ -249,6 +264,7 @@ _SETTINGS: list[Setting] = [
         label='Use STARTTLS',
         help_text='Negotiate TLS on the SMTP connection.',
         group='mail',
+        apply_mode='reinit',
     ),
     Setting(
         key='mail_username',
@@ -257,6 +273,7 @@ _SETTINGS: list[Setting] = [
         label='SMTP username',
         help_text='Leave empty for a relay that does not authenticate.',
         group='mail',
+        apply_mode='reinit',
     ),
     Setting(
         key='mail_password',
@@ -269,6 +286,7 @@ _SETTINGS: list[Setting] = [
             'SECRET_KEY makes it undecryptable, as it does stored API keys.'
         ),
         group='mail',
+        apply_mode='reinit',
     ),
     Setting(
         key='mail_default_sender',
@@ -277,6 +295,7 @@ _SETTINGS: list[Setting] = [
         label='From address',
         help_text='Envelope sender on every message the portal sends.',
         group='mail',
+        apply_mode='reinit',
     ),
 
     # --- Branding ----------------------------------------------------------

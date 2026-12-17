@@ -2,7 +2,7 @@
 import pytest
 
 from app import create_app, settings
-from app.models import SystemSettings, REDACTED
+from app.models import SystemSettings, User, REDACTED
 from app.settings_registry import REGISTRY
 
 
@@ -54,8 +54,19 @@ def test_set_stores_the_registered_value_type(app, db):
 
 
 def test_set_records_the_user_who_changed_it(app, db):
+    # The passthrough the audit trail depends on: without it every change
+    # would be attributed to nobody.
     with app.app_context():
-        settings.set('lockout_threshold', 7, user_id=None)
+        admin = User(username='settings-admin', email='settings-admin@example.com',
+                     role='admin', is_active=True)
+        admin.set_password('x')
+        db.session.add(admin)
+        db.session.commit()
+
+        settings.set('lockout_threshold', 7, user_id=admin.id)
+
+        row = SystemSettings.query.filter_by(key='lockout_threshold').first()
+        assert row.updated_by == admin.id
         assert settings.get('lockout_threshold') == 7
 
 

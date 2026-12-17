@@ -92,15 +92,35 @@ def test_every_numeric_setting_is_bounded():
     assert unbounded == []
 
 
+# The settings that back a Flask config key, split by what the sync owes them.
+# `settings.sync_to_config` converts these two: they are stored in human units,
+# but Flask reads a bare int `PERMANENT_SESSION_LIFETIME` as *seconds* (so
+# pushing 480 gives an eight-minute session, not eight hours, and nothing
+# errors), and Flask-Login raises on a bare int `REMEMBER_COOKIE_DURATION`.
+CONFIG_KEYS_NEEDING_TIMEDELTA = {
+    'session_lifetime_minutes': 'PERMANENT_SESSION_LIFETIME',
+    'remember_cookie_days': 'REMEMBER_COOKIE_DURATION',
+}
+
+# These are pushed into app.config unchanged.
+CONFIG_KEYS_PUSHED_DIRECTLY = {
+    'waas_api_timeout': 'WAAS_API_TIMEOUT',
+    'waas_api_retry_total': 'WAAS_API_RETRY_TOTAL',
+    'public_base_url': 'PUBLIC_BASE_URL',
+}
+
+
 def test_config_key_assignments():
     config_keys = {s.key: s.config_key for s in REGISTRY.values() if s.config_key}
-    assert config_keys == {
-        'session_lifetime_minutes': 'PERMANENT_SESSION_LIFETIME',
-        'remember_cookie_days': 'REMEMBER_COOKIE_DURATION',
-        'waas_api_timeout': 'WAAS_API_TIMEOUT',
-        'waas_api_retry_total': 'WAAS_API_RETRY_TOTAL',
-        'public_base_url': 'PUBLIC_BASE_URL',
-    }
+    assert config_keys == CONFIG_KEYS_NEEDING_TIMEDELTA | CONFIG_KEYS_PUSHED_DIRECTLY
+
+
+def test_the_converted_config_keys_are_the_ones_stored_in_human_units():
+    # A new config-backed setting must be classified above, not just added:
+    # an unconverted time value fails silently rather than loudly.
+    assert all(REGISTRY[key].value_type == 'int' and key.rsplit('_', 1)[-1] in ('minutes', 'days')
+               for key in CONFIG_KEYS_NEEDING_TIMEDELTA)
+    assert not CONFIG_KEYS_NEEDING_TIMEDELTA.keys() & CONFIG_KEYS_PUSHED_DIRECTLY.keys()
 
 
 def test_the_mail_password_is_the_only_encrypted_setting():
@@ -131,5 +151,16 @@ def test_every_setting_is_labelled_and_explained():
         assert setting.help_text.strip()
 
 
-def test_every_apply_mode_is_live_in_tier_a():
-    assert {s.apply_mode for s in REGISTRY.values()} == {'live'}
+def test_nothing_in_tier_a_requires_a_restart():
+    # The spec's actual constraint. 'live' and 'reinit' both take effect
+    # without one; only 'restart' would not, and Tier A has none.
+    assert {s.apply_mode for s in REGISTRY.values()} <= {'live', 'reinit'}
+
+
+def test_the_mail_settings_reinitialise_rather_than_apply_live():
+    # Flask-Mail snapshots server/port/credentials into app.extensions['mail']
+    # at init_app, so a config change alone never reaches mail.send(). Saving
+    # one has to rebuild that state, which is what 'reinit' means.
+    by_mode = {key: s.apply_mode for key, s in REGISTRY.items()}
+    assert {key for key, mode in by_mode.items() if mode == 'reinit'} == {
+        s.key for s in REGISTRY.values() if s.group == 'mail'}
