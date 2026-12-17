@@ -1,9 +1,16 @@
 import json
+import logging
 from datetime import datetime, timezone
+from cryptography.fernet import InvalidToken
 from flask_login import UserMixin
 from werkzeug.security import generate_password_hash, check_password_hash
 from sqlalchemy import or_, text
 from app import db
+from app.encryption import encrypt_value, decrypt_value
+
+logger = logging.getLogger(__name__)
+
+REDACTED = '********'
 
 
 class User(UserMixin, db.Model):
@@ -431,6 +438,12 @@ class SystemSettings(db.Model):
             return int(setting.value)
         elif setting.value_type == 'json':
             return json.loads(setting.value)
+        elif setting.value_type == 'encrypted':
+            try:
+                return decrypt_value(setting.value)
+            except InvalidToken:
+                logger.warning('Failed to decrypt setting %r; returning default', key)
+                return default
         return setting.value
 
     @staticmethod
@@ -443,6 +456,8 @@ class SystemSettings(db.Model):
             str_value = 'true' if value else 'false'
         elif value_type == 'json':
             str_value = json.dumps(value)
+        elif value_type == 'encrypted':
+            str_value = encrypt_value(str(value))
         else:
             str_value = str(value)
 
@@ -476,6 +491,8 @@ class SystemSettings(db.Model):
                 settings[setting.key] = int(setting.value)
             elif setting.value_type == 'json':
                 settings[setting.key] = json.loads(setting.value)
+            elif setting.value_type == 'encrypted':
+                settings[setting.key] = REDACTED
             else:
                 settings[setting.key] = setting.value
         return settings
