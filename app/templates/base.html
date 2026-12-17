@@ -15,7 +15,7 @@
     </script>
     {% block extra_css %}{% endblock %}
 </head>
-<body{% if current_user.is_authenticated %} data-authenticated="true"{% endif %}>
+<body{% if current_user.is_authenticated %} data-authenticated="true" data-session-lifetime-minutes="{{ session_lifetime_minutes }}" data-session-warning-minutes="{{ session_warning_minutes }}"{% endif %}>
     <a href="#main-content" class="visually-hidden-focusable position-absolute p-2 bg-primary text-white">{{ _('Skip to main content') }}</a>
     <!-- Navigation -->
     {# navbar-expand-xxl, not -lg: the bar needs ~1500px once the utility

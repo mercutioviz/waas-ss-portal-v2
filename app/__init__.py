@@ -261,9 +261,19 @@ def create_app(config_name='default'):
     # Context processor to inject version and date into all templates
     @app.context_processor
     def inject_version():
-        """Make version available to all templates"""
+        """Make version, and the administered session timer values, available
+        to all templates. The latter live here rather than in a dedicated
+        processor because Task 8 extends this same dict with `app_name` --
+        one processor, not two."""
         from config import VERSION
-        return {'app_version': VERSION, 'today_date': datetime.utcnow().date()}
+
+        from app import settings
+        return {
+            'app_version': VERSION,
+            'today_date': datetime.utcnow().date(),
+            'session_lifetime_minutes': settings.get('session_lifetime_minutes'),
+            'session_warning_minutes': settings.get('session_warning_minutes'),
+        }
 
     # Context processor to inject locale into all templates
     @app.context_processor
