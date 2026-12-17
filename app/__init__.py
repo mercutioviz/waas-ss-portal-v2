@@ -261,10 +261,11 @@ def create_app(config_name='default'):
     # Context processor to inject version and date into all templates
     @app.context_processor
     def inject_version():
-        """Make version, and the administered session timer values, available
-        to all templates. The latter live here rather than in a dedicated
-        processor because Task 8 extends this same dict with `app_name` --
-        one processor, not two."""
+        """Make version, the administered session timer values, and the
+        administered app name available to all templates (and to templates
+        rendered outside a request, e.g. scheduled report emails -- this is
+        an app-level context processor, registered under the `None` key that
+        Flask's `update_template_context` always applies, request or not)."""
         from config import VERSION
 
         from app import settings
@@ -273,6 +274,7 @@ def create_app(config_name='default'):
             'today_date': datetime.utcnow().date(),
             'session_lifetime_minutes': settings.get('session_lifetime_minutes'),
             'session_warning_minutes': settings.get('session_warning_minutes'),
+            'app_name': settings.get('app_name'),
         }
 
     # Context processor to inject locale into all templates

@@ -7,8 +7,9 @@ written to be reusable by the later tasks appended to this file: `user`,
 
 This file currently covers Task 6 (the retention sweeps and the storage page
 read their windows from `app.settings` instead of the module constants in
-`app.background_tasks`) and Task 7 (the `mail_*` settings' save-time apply
-hook, and the "send test email" action).
+`app.background_tasks`), Task 7 (the `mail_*` settings' save-time apply
+hook, and the "send test email" action), and Task 8 (the `public_base_url`
+validator and the `app_name` branding setting).
 """
 from datetime import datetime, timedelta
 
@@ -18,6 +19,7 @@ from app import settings
 from app.background_tasks import run_log_pull, run_site_profile_cleanup
 from app.logpull.windows import MODE_SAMPLE
 from app.models import AuditLog, LogPull, SiteProfile, SystemSettings, User, WaasAccount
+from app.settings_registry import validate_public_base_url
 
 
 def raises_oserror(*args, **kwargs):
@@ -341,3 +343,49 @@ class TestMailConfigAppliesAtStartup:
             with app.app_context():
                 _db.session.remove()
                 _db.drop_all()
+
+
+class TestPublicBaseUrlValidator:
+    """`validate_public_base_url` is not called by `settings.set`/`get` --
+    it is here for Task 9's form to call before storing a value. A wrong
+    value is a silent security downgrade (see "Hostnames" in CLAUDE.md), so
+    the bar is an absolute https:// URL naming only a host."""
+
+    @pytest.mark.parametrize('bad', [
+        'http://portal.waaslab.com',        # not https
+        'portal.waaslab.com',               # not absolute
+        'https://portal.waaslab.com/x',     # has a path
+        '',
+        'https://',
+    ])
+    def test_public_base_url_rejects(self, bad):
+        with pytest.raises(ValueError):
+            validate_public_base_url(bad)
+
+    def test_public_base_url_accepts_the_current_default(self):
+        validate_public_base_url('https://v2.ssportal.waaslab.com')
+
+
+class TestAppNameRendersFromSettings:
+    def test_app_name_renders_from_settings(self, app, db, logged_in_client):
+        settings.set('app_name', 'Lab Portal')
+        resp = logged_in_client.get('/', follow_redirects=True)
+        assert 'Lab Portal' in resp.get_data(as_text=True)
+
+    def test_app_name_renders_in_scheduled_report_email(self, app, db):
+        """`inject_version` is an app-level context processor (registered
+        under Flask's `None` key), so it is applied by `update_template_context`
+        whether or not a request is in flight -- which is exactly the
+        situation `send_report_email` renders in, from inside a scheduler
+        job with only an app context."""
+        from flask import render_template
+
+        settings.set('app_name', 'Lab Portal')
+        with app.app_context():
+            html = render_template(
+                'email/waf_summary.html',
+                report=type('R', (), {'name': 'n', 'account': None})(),
+                summary={'generated_at': 'now'},
+                report_label='WAF Summary',
+            )
+        assert 'Lab Portal' in html

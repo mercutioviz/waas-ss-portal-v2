@@ -17,7 +17,8 @@ side — `app/__init__.py` must import `app.settings` *inside* `create_app()`,
 never at module scope.
 """
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Callable
+from urllib.parse import urlsplit
 
 from app.background_tasks import (
     COMPARISON_RAW_RETENTION_DAYS,
@@ -62,6 +63,13 @@ class Setting:
             Nothing in Tier A is 'restart'; the `mail_*` settings are 'reinit'
             because Flask-Mail snapshots its config at `init_app`, so saving
             them has to rebuild `app.extensions['mail']`.
+        validator: Optional value-level check beyond type coercion and the
+            `minimum`/`maximum` bounds above. Takes the candidate value and
+            raises `ValueError` if it is unacceptable; returns `None`
+            otherwise. Not called by `settings.set` or `settings.get` --
+            those only coerce and bounds-check. It is here for a consumer
+            that validates a submitted value before it is stored, such as
+            the settings form.
     """
 
     key: str
@@ -74,6 +82,29 @@ class Setting:
     minimum: int | None = None
     maximum: int | None = None
     apply_mode: str = 'live'
+    validator: Callable[[Any], None] | None = None
+
+
+def validate_public_base_url(value: str) -> None:
+    """Raise `ValueError` unless `value` is an absolute `https` URL naming
+    only a host -- no path, query or fragment.
+
+    This backs the one setting in the registry where a wrong value is a
+    silent security downgrade rather than a visible error (see "Hostnames"
+    in `CLAUDE.md`): a URL built from the wrong name routes a recipient
+    around the WaaS edge entirely, with nothing failing loudly. `http` is
+    rejected outright -- there is no deployment of this portal where the
+    public base URL is legitimately plain HTTP. A path, query or fragment is
+    rejected because `join_public()` appends its own path onto this value;
+    letting one through here would silently double it up.
+    """
+    parts = urlsplit(value)
+    if parts.scheme != 'https':
+        raise ValueError(f'{value!r} must be an absolute https:// URL')
+    if not parts.netloc:
+        raise ValueError(f'{value!r} must include a host')
+    if parts.path or parts.query or parts.fragment:
+        raise ValueError(f'{value!r} must not have a path, query or fragment')
 
 
 #: Group key and display label, in the order the settings page renders them.
@@ -322,6 +353,7 @@ _SETTINGS: list[Setting] = [
         ),
         group='branding',
         config_key='PUBLIC_BASE_URL',
+        validator=validate_public_base_url,
     ),
 
     # --- WaaS API client ---------------------------------------------------
