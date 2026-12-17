@@ -71,7 +71,7 @@ The `app.waas_client` logger runs at INFO in production and DEBUG only under `ap
 | SQLite DB | `instance/waas-portal-v2.db` |
 | DB URL env | `DATABASE_URL=sqlite:////home/admin/waas-ss-portal-v2/instance/waas-portal-v2.db` |
 | Gunicorn proc_name | `waas-portal-v2` |
-| SECRET_KEY | (systemd env) — still the inherited `dev-secret-key-change-in-production`. It derives the Fernet key for stored API keys, so **rotating it makes every stored credential undecryptable** unless they are decrypted with the old key and re-encrypted with the new one in one operation. |
+| SECRET_KEY | (systemd env) — still the inherited `dev-secret-key-change-in-production`. It derives the Fernet key for stored API keys, so **rotating it makes every stored credential undecryptable** unless they are decrypted with the old key and re-encrypted with the new one in one operation. The administered `mail_password` setting (see "Administered settings" below) is Fernet-encrypted the same way and joins this list — a `SECRET_KEY` rotation orphans it exactly as it would an API key. |
 
 ### Hostnames
 
@@ -196,6 +196,38 @@ non-transactional DDL has already left a partial table behind.
 - `app/forms.py` — WTForms
 - `app/encryption.py` — Fernet encrypt/decrypt for API keys at rest
 - `app/probe_identity.py` — the User-Agent every origin-facing probe sends
+
+### Administered settings (`app/settings_registry.py`, `app/settings.py`)
+
+`app/settings_registry.py` is the single source of truth for what settings
+exist, what they default to, and what range they may take — it is
+deliberately data-only (no I/O, no database, no Flask), which is also why its
+`label`/`help_text` are not `_l()`-wrapped and the settings page renders them
+in English regardless of locale. Values live in the `system_settings` table
+and are read through `app/settings.py`, which caches the effective value per
+app in `app.extensions['settings_cache']` and falls back to the registry
+default whenever a stored value is missing, unreadable as its declared type,
+or outside its bounds.
+
+**`app.settings` must be imported inside functions, never at module scope.**
+`app/settings_registry.py` imports `app.background_tasks` for the retention
+constants it defaults to, and `app.background_tasks` does not import
+`app.settings` back — but `app/__init__.py` importing `app.settings` at
+module scope would still create a circular import through `create_app()`.
+Every existing call site (`app/__init__.py`, `app/routes/admin.py`) imports
+it locally for this reason; follow the same pattern for any new one.
+
+**One default is a literal in two places and can drift.** The retention
+settings (`site_profile_retention_days` and siblings) default by *referencing*
+the constants in `app/background_tasks.py`, so the registry and the code
+cannot disagree. `session_lifetime_minutes` does not: the registry's default
+is `480`, but `config.py:31` still has `PERMANENT_SESSION_LIFETIME =
+timedelta(minutes=30)` as a literal. In practice that literal is only the
+pre-sync fallback — `sync_to_config()` overwrites it from the registry's
+effective value on every request, so it is live only if the `system_settings`
+read itself fails, in which case sessions revert to the old 30-minute
+behaviour. Whether to change that literal to match is a decision for the
+final branch review, not something resolved here.
 
 ### Probe identity (`app/probe_identity.py`)
 
