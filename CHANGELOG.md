@@ -8,6 +8,39 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Every scheduled job was running twice
+
+Found while reviewing portal health on 2026-12-17: in production the arbiter
+and the worker were each firing every APScheduler job. Six hours of journal
+showed perfectly symmetric per-PID counts — `run_due_comparisons` 70/70,
+`run_reports` 23/23, `capture_security_metrics` 6/6, each nightly cleanup 1/1.
+The visible cost was doubled WaaS API calls, arriving as pairs of identical
+requests about a second apart.
+
+- **Cause:** `preload_app = True` makes `create_app()` — and the
+  `scheduler.start()` at the end of it — run in the gunicorn *arbiter*, before
+  fork. The gevent worker class monkey-patches threading before preload, so
+  APScheduler's background thread is really a greenlet; greenlets live in
+  process memory, so `fork()` handed the worker a live, running scheduler.
+  Both processes have exactly one OS thread, which is what confirmed the
+  mechanism.
+- **Fix:** the arbiter now only *registers* the jobs. `gunicorn.conf.py` sets
+  `WAAS_SCHEDULER_DEFERRED=1` at config-load time (which gunicorn does well
+  before it preloads) and starts the scheduler in the worker from its
+  `post_worker_init` hook.
+- **`post_worker_init`, not `post_fork`:** gunicorn calls `post_fork` *before*
+  `GeventWorker.init_process()` runs `hub.reinit()`, so a greenlet spawned
+  there would bind to the stale pre-fork hub. `post_worker_init` runs at the
+  end of `init_process()`, after the hub exists.
+- Only an explicit `"1"` defers, so a stray value cannot leave a deployment
+  with no scheduler at all — the quieter and worse failure.
+- Nothing customer-visible had doubled: there are no active scheduled reports
+  and `report_runs` is empty, so no report was ever sent twice, and metric
+  snapshots did not duplicate. Anyone activating a scheduled report would have
+  hit it, though.
+- The fix assumes `workers = 1`; a test pins that, since the hook runs per
+  worker and raising the count would bring the double-run back N-fold.
+
 ### Added — Filterable application pickers
 
 Every place the portal asks you to choose an application is now sorted by
