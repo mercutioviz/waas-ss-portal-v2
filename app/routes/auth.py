@@ -22,8 +22,10 @@ def login():
         user = User.query.filter_by(username=form.username.data).first()
 
         # Account lockout check
-        if user and (user.failed_login_attempts or 0) >= 5 and user.last_failed_login:
-            lockout_duration = 15  # minutes
+        from app import settings
+        lockout_threshold = settings.get('lockout_threshold')
+        if user and (user.failed_login_attempts or 0) >= lockout_threshold and user.last_failed_login:
+            lockout_duration = settings.get('lockout_duration_minutes')
             elapsed = (datetime.utcnow() - user.last_failed_login).total_seconds() / 60
             if elapsed < lockout_duration:
                 remaining = int(lockout_duration - elapsed) + 1

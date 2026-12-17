@@ -5,6 +5,27 @@ from wtforms.validators import DataRequired, Length, Email, EqualTo, ValidationE
 from flask_wtf.file import FileField, FileAllowed
 
 
+def _append_password_length_validator(field):
+    """Append the administered minimum-length validator to a password field.
+
+    `Length(min=...)` binds at class-definition time, so a dynamic minimum
+    can't live in a field's static `validators` list. Every form that sets a
+    password calls this from its own `__init__`, after `super().__init__()`.
+
+    Reassigns `field.validators` to a new list rather than appending in
+    place: `wtforms.Field.__init__` does `self.validators = validators or
+    self.validators` with no copy, so the list object is the very one held
+    by the class-level `UnboundField` and shared by every instance of the
+    form. Appending to it would grow that shared list by one validator on
+    every form instantiation, for the life of the process.
+    """
+    from app import settings
+    min_length = settings.get('password_min_length')
+    field.validators = field.validators + [
+        Length(min=min_length, message=_l('Password must be at least %(min_length)s characters', min_length=min_length))
+    ]
+
+
 class LoginForm(FlaskForm):
     """Form for user login"""
     username = StringField(
@@ -48,7 +69,7 @@ class RegistrationForm(FlaskForm):
     )
     password = PasswordField(
         _l('Password'),
-        validators=[DataRequired(), Length(min=8, message=_l('Password must be at least 8 characters'))],
+        validators=[DataRequired()],
         render_kw={'placeholder': _l('Enter password'), 'class': 'form-control'}
     )
     password_confirm = PasswordField(
@@ -69,6 +90,10 @@ class RegistrationForm(FlaskForm):
     )
     is_active = BooleanField(_l('Account Active'), default=True, render_kw={'class': 'form-check-input'})
     submit = SubmitField(_l('Create User'), render_kw={'class': 'btn btn-primary'})
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _append_password_length_validator(self.password)
 
     def validate_username(self, username):
         from app.models import User
@@ -103,7 +128,7 @@ class ChangePasswordForm(FlaskForm):
     )
     new_password = PasswordField(
         _l('New Password'),
-        validators=[DataRequired(), Length(min=8)],
+        validators=[DataRequired()],
         render_kw={'placeholder': _l('Enter new password'), 'class': 'form-control'}
     )
     new_password_confirm = PasswordField(
@@ -112,6 +137,10 @@ class ChangePasswordForm(FlaskForm):
         render_kw={'placeholder': _l('Confirm new password'), 'class': 'form-control'}
     )
     submit = SubmitField(_l('Change Password'), render_kw={'class': 'btn btn-primary'})
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _append_password_length_validator(self.new_password)
 
 
 class WaasAccountForm(FlaskForm):
@@ -213,7 +242,7 @@ class UserCreateForm(FlaskForm):
     )
     password = PasswordField(
         _l('Password'),
-        validators=[DataRequired(), Length(min=8, message=_l('Password must be at least 8 characters'))],
+        validators=[DataRequired()],
         render_kw={'placeholder': _l('Enter password'), 'class': 'form-control'}
     )
     password_confirm = PasswordField(
@@ -229,6 +258,10 @@ class UserCreateForm(FlaskForm):
         render_kw={'class': 'form-select'}
     )
     submit = SubmitField(_l('Create User'), render_kw={'class': 'btn btn-primary'})
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _append_password_length_validator(self.password)
 
     def validate_username(self, username):
         from app.models import User
@@ -264,10 +297,14 @@ class UserEditForm(FlaskForm):
     is_active = BooleanField(_l('Account Active'), render_kw={'class': 'form-check-input'})
     new_password = PasswordField(
         _l('New Password (leave blank to keep current)'),
-        validators=[Optional(), Length(min=8)],
+        validators=[Optional()],
         render_kw={'placeholder': _l('Leave blank to keep current password'), 'class': 'form-control'}
     )
     submit = SubmitField(_l('Update User'), render_kw={'class': 'btn btn-primary'})
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        _append_password_length_validator(self.new_password)
 
 
 class CertificateUploadForm(FlaskForm):

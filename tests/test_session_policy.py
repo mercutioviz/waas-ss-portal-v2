@@ -6,12 +6,15 @@ rather than carrying their own hardcoded copy.
 `tests/conftest.py`, so `settings.set`/`settings.get` can be called directly
 without an explicit `with app.app_context():`.
 """
+from datetime import datetime, timedelta
 from pathlib import Path
 
 import pytest
 
 from app import settings
+from app.forms import ChangePasswordForm
 from app.models import User
+from app.settings_registry import REGISTRY
 
 
 @pytest.fixture
@@ -48,3 +51,41 @@ def test_session_attributes_absent_when_anonymous(client, db):
 def test_app_js_has_no_hardcoded_timeout_literals():
     src = Path('app/static/js/app.js').read_text()
     assert 'WARNING_MS = 28' not in src and 'LOGOUT_MS = 30' not in src
+
+
+def test_lockout_threshold_is_administered(client, db, user):
+    settings.set('lockout_threshold', 3)   # 3 is the registered minimum; 2 would fall back to the default
+    for _ in range(3):
+        client.post('/auth/login', data={'username': user.username, 'password': 'wrong'})
+    # A fourth attempt is refused as locked, even with the correct password.
+    resp = client.post('/auth/login', data={'username': user.username, 'password': 'x'}, follow_redirects=True)
+    html = resp.get_data(as_text=True)
+    assert 'Account locked due to too many failed attempts' in html
+
+
+def test_lockout_duration_is_administered(client, db, user):
+    settings.set('lockout_duration_minutes', 1)
+    user.failed_login_attempts = 5
+    user.last_failed_login = datetime.utcnow() - timedelta(minutes=2)
+    db.session.commit()
+    # The lockout is older than the configured 1-minute duration, so the
+    # correct password lets the user in again.
+    resp = client.post('/auth/login', data={'username': user.username, 'password': 'x'}, follow_redirects=True)
+    html = resp.get_data(as_text=True)
+    assert 'Welcome back' in html
+    assert 'Account locked' not in html
+
+
+def test_password_minimum_is_administered(app, db):
+    settings.set('password_min_length', 12)
+    with app.test_request_context(method='POST', data={
+        'current_password': 'whatever',
+        'new_password': 'short1234',
+        'new_password_confirm': 'short1234',
+    }):
+        form = ChangePasswordForm()
+        assert not form.validate()
+
+
+def test_password_minimum_cannot_be_set_below_eight():
+    assert REGISTRY['password_min_length'].minimum == 8
