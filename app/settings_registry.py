@@ -1,0 +1,338 @@
+"""Declarative definitions of every administered setting.
+
+This module is the single source of truth for what the admin settings page
+offers, what each value means, what it defaults to and what range it may take.
+It is data only: no I/O, no database, no Flask. `app.settings` reads it to
+resolve an effective value; the settings form builds its fields from it.
+
+Defaults *reference* the constant they replace rather than copying the number,
+so the registry and the code that still carries a literal cannot drift. The
+retention constants in `app.background_tasks` and the `Config` attributes stay
+where they are — the registry names them as its declared defaults, while the
+live value comes from the database through `app.settings`.
+
+Importing `app.background_tasks` here is deliberate and safe: it does not
+import this module or `app.settings`. The matching constraint is on the other
+side — `app/__init__.py` must import `app.settings` *inside* `create_app()`,
+never at module scope.
+"""
+from dataclasses import dataclass
+from typing import Any
+
+from app.background_tasks import (
+    COMPARISON_RAW_RETENTION_DAYS,
+    LOG_PULL_RAW_RETENTION_DAYS,
+    LOG_PULL_RESULT_RETENTION_DAYS,
+    SECURITY_METRIC_RETENTION_DAYS,
+    SITE_PROFILE_RETENTION_DAYS,
+    TRAFFIC_HINT_RETENTION_DAYS,
+)
+from config import Config
+
+
+@dataclass(frozen=True)
+class Setting:
+    """One administered setting.
+
+    Attributes:
+        key: Storage key, also the form field name.
+        value_type: One of `SystemSettings`' types — 'string', 'int', 'bool'
+            or 'encrypted'.
+        default: Value used when nothing is stored, or when what is stored
+            cannot be read as this type or falls outside the bounds.
+        label: Field label on the settings page.
+        help_text: One or two sentences saying what the value does.
+        group: Which card the field renders in; a key from `GROUPS`.
+        config_key: Flask config key this setting backs, if any. Every entry
+            carrying one is pushed into `app.config` by `settings.sync_to_config`.
+        minimum: Inclusive lower bound for numeric settings.
+        maximum: Inclusive upper bound for numeric settings.
+        apply_mode: How a change takes effect — 'live', 'reinit' or 'restart'.
+            Everything in Tier A is 'live'; the page badges the others.
+    """
+
+    key: str
+    value_type: str
+    default: Any
+    label: str
+    help_text: str
+    group: str
+    config_key: str | None = None
+    minimum: int | None = None
+    maximum: int | None = None
+    apply_mode: str = 'live'
+
+
+#: Group key and display label, in the order the settings page renders them.
+GROUPS: list[tuple[str, str]] = [
+    ('session', 'Session and authentication'),
+    ('retention', 'Data retention'),
+    ('mail', 'Email (SMTP)'),
+    ('branding', 'Branding'),
+    ('waas_api', 'WaaS API client'),
+]
+
+
+_SETTINGS: list[Setting] = [
+    # --- Session and authentication ---------------------------------------
+    Setting(
+        key='session_lifetime_minutes',
+        value_type='int',
+        default=480,
+        label='Session lifetime (minutes)',
+        help_text=(
+            'How long a session survives without activity. The browser derives '
+            'its own warning and logout timers from this value, so the two '
+            'cannot disagree. Activity in an open tab extends the session.'
+        ),
+        group='session',
+        config_key='PERMANENT_SESSION_LIFETIME',
+        minimum=5,
+        maximum=10080,
+    ),
+    Setting(
+        key='session_warning_minutes',
+        value_type='int',
+        default=2,
+        label='Expiry warning (minutes before)',
+        help_text=(
+            'How long before expiry the "session about to end" dialog appears. '
+            'Must be less than the session lifetime.'
+        ),
+        group='session',
+        minimum=1,
+        maximum=60,
+    ),
+    Setting(
+        key='remember_cookie_days',
+        value_type='int',
+        default=14,
+        label='"Remember me" duration (days)',
+        help_text=(
+            'How long the "Remember me" cookie keeps a user signed in across '
+            'browser restarts. Previously the Flask-Login default of 365 days.'
+        ),
+        group='session',
+        config_key='REMEMBER_COOKIE_DURATION',
+        minimum=1,
+        maximum=90,
+    ),
+    Setting(
+        key='lockout_threshold',
+        value_type='int',
+        default=5,
+        label='Failed logins before lockout',
+        help_text='Consecutive failed sign-ins that lock an account.',
+        group='session',
+        minimum=3,
+        maximum=20,
+    ),
+    Setting(
+        key='lockout_duration_minutes',
+        value_type='int',
+        default=15,
+        label='Lockout duration (minutes)',
+        help_text='How long a locked account stays locked.',
+        group='session',
+        minimum=1,
+        maximum=1440,
+    ),
+    Setting(
+        key='password_min_length',
+        value_type='int',
+        default=8,
+        label='Minimum password length',
+        help_text=(
+            'Applies to new and changed passwords only; existing passwords are '
+            'not invalidated. The policy can be strengthened but not weakened '
+            'below eight characters.'
+        ),
+        group='session',
+        minimum=8,
+        maximum=128,
+    ),
+
+    # --- Data retention ----------------------------------------------------
+    Setting(
+        key='site_profile_retention_days',
+        value_type='int',
+        default=SITE_PROFILE_RETENTION_DAYS,
+        label='Site profiles (days)',
+        help_text='How long profiler runs are kept before the nightly sweep deletes them.',
+        group='retention',
+        minimum=1,
+        maximum=365,
+    ),
+    Setting(
+        key='security_metric_retention_days',
+        value_type='int',
+        default=SECURITY_METRIC_RETENTION_DAYS,
+        label='Security metric snapshots (days)',
+        help_text='How long the per-app security dashboard keeps its captured counters.',
+        group='retention',
+        minimum=1,
+        maximum=365,
+    ),
+    Setting(
+        key='traffic_hint_retention_days',
+        value_type='int',
+        default=TRAFFIC_HINT_RETENTION_DAYS,
+        label='Traffic hints (days)',
+        help_text=(
+            'How long an unvisited traffic hint row is kept. Hints go stale long '
+            'before this; the sweep only reclaims space.'
+        ),
+        group='retention',
+        minimum=1,
+        maximum=90,
+    ),
+    Setting(
+        key='log_pull_raw_retention_days',
+        value_type='int',
+        default=LOG_PULL_RAW_RETENTION_DAYS,
+        label='Log pull raw rows (days)',
+        help_text=(
+            'How long the raw log rows behind a pull are kept. These dominate '
+            'database size. Must be shorter than the analysis retention below.'
+        ),
+        group='retention',
+        minimum=1,
+        maximum=30,
+    ),
+    Setting(
+        key='log_pull_result_retention_days',
+        value_type='int',
+        default=LOG_PULL_RESULT_RETENTION_DAYS,
+        label='Log pull analyses (days)',
+        help_text='How long a pull\'s computed analysis is kept after its raw rows go.',
+        group='retention',
+        minimum=1,
+        maximum=365,
+    ),
+    Setting(
+        key='comparison_raw_retention_days',
+        value_type='int',
+        default=COMPARISON_RAW_RETENTION_DAYS,
+        label='Comparison raw rows (days)',
+        help_text=(
+            'Before/after comparison windows keep their rows longer than an '
+            'ad-hoc pull: a comparison is a baseline you come back to.'
+        ),
+        group='retention',
+        minimum=1,
+        maximum=90,
+    ),
+
+    # --- Email (SMTP) ------------------------------------------------------
+    Setting(
+        key='mail_server',
+        value_type='string',
+        default=Config.MAIL_SERVER,
+        label='SMTP server',
+        help_text='Hostname of the relay used for password resets and scheduled reports.',
+        group='mail',
+    ),
+    Setting(
+        key='mail_port',
+        value_type='int',
+        default=Config.MAIL_PORT,
+        label='SMTP port',
+        help_text='Usually 587 for STARTTLS or 25 for an unauthenticated local relay.',
+        group='mail',
+        minimum=1,
+        maximum=65535,
+    ),
+    Setting(
+        key='mail_use_tls',
+        value_type='bool',
+        default=Config.MAIL_USE_TLS,
+        label='Use STARTTLS',
+        help_text='Negotiate TLS on the SMTP connection.',
+        group='mail',
+    ),
+    Setting(
+        key='mail_username',
+        value_type='string',
+        default=Config.MAIL_USERNAME or '',
+        label='SMTP username',
+        help_text='Leave empty for a relay that does not authenticate.',
+        group='mail',
+    ),
+    Setting(
+        key='mail_password',
+        value_type='encrypted',
+        default=Config.MAIL_PASSWORD or '',
+        label='SMTP password',
+        help_text=(
+            'Stored encrypted, like every other credential this portal holds. '
+            'Leave the field empty to keep the current password. Rotating '
+            'SECRET_KEY makes it undecryptable, as it does stored API keys.'
+        ),
+        group='mail',
+    ),
+    Setting(
+        key='mail_default_sender',
+        value_type='string',
+        default=Config.MAIL_DEFAULT_SENDER,
+        label='From address',
+        help_text='Envelope sender on every message the portal sends.',
+        group='mail',
+    ),
+
+    # --- Branding ----------------------------------------------------------
+    Setting(
+        key='app_name',
+        value_type='string',
+        default='WaaS Self-Service Portal',
+        label='Application name',
+        help_text='Shown in the navbar, page titles and outgoing email.',
+        group='branding',
+    ),
+    Setting(
+        key='public_base_url',
+        value_type='string',
+        default=Config.PUBLIC_BASE_URL,
+        label='Public base URL',
+        help_text=(
+            'The name the portal calls itself by in anything that outlives the '
+            'request — today, password-reset links. It cannot be derived from '
+            'the request, because the WaaS edge rewrites Host and the rewritten '
+            'name resolves straight to this origin. Set it to the edge-fronted '
+            'name the certificate covers: a wrong value sends recipients around '
+            'WaaS protection, with nothing visibly failing.'
+        ),
+        group='branding',
+        config_key='PUBLIC_BASE_URL',
+    ),
+
+    # --- WaaS API client ---------------------------------------------------
+    Setting(
+        key='waas_api_timeout',
+        value_type='int',
+        default=Config.WAAS_API_TIMEOUT,
+        label='Request timeout (seconds)',
+        help_text=(
+            'How long to wait for an upstream WaaS API response. Capped at 120 '
+            'to match the gunicorn worker timeout — a longer wait cannot be '
+            'honoured, because the worker is killed first.'
+        ),
+        group='waas_api',
+        config_key='WAAS_API_TIMEOUT',
+        minimum=5,
+        maximum=120,
+    ),
+    Setting(
+        key='waas_api_retry_total',
+        value_type='int',
+        default=Config.WAAS_API_RETRY_TOTAL,
+        label='Retries per request',
+        help_text='How many times a failed WaaS API call is retried. Zero disables retries.',
+        group='waas_api',
+        config_key='WAAS_API_RETRY_TOTAL',
+        minimum=0,
+        maximum=5,
+    ),
+]
+
+#: Every administered setting, keyed by storage key.
+REGISTRY: dict[str, Setting] = {setting.key: setting for setting in _SETTINGS}
