@@ -17,9 +17,10 @@ import pytest
 
 from app import settings
 from app.background_tasks import run_log_pull, run_site_profile_cleanup
+from app.forms import SystemSettingsForm
 from app.logpull.windows import MODE_SAMPLE
 from app.models import AuditLog, LogPull, SiteProfile, SystemSettings, User, WaasAccount
-from app.settings_registry import validate_public_base_url
+from app.settings_registry import REGISTRY, validate_public_base_url
 
 
 def raises_oserror(*args, **kwargs):
@@ -441,3 +442,88 @@ class TestAppNameRendersFromSettings:
                 report_label='WAF Summary',
             )
         assert 'Lab Portal' in html
+
+
+def _default_form_data(**overrides):
+    """Every registered key at its registry default, so a test only has to
+    spell out the field(s) it actually cares about. Built from
+    `Setting.default`, not `settings.all_effective()` -- the latter redacts
+    `mail_password`, which would make every test have to know about the
+    sentinel just to build a baseline submission."""
+    data = {key: setting.default for key, setting in REGISTRY.items()}
+    data.update(overrides)
+    return data
+
+
+class TestSystemSettingsFormBounds:
+    """Task 9: fields generated from REGISTRY, bounds enforced via
+    NumberRange, and the two cross-field rules `validate()` adds on top."""
+
+    def test_rejects_warning_not_less_than_lifetime(self, app):
+        form = SystemSettingsForm(data=_default_form_data(
+            session_lifetime_minutes=30, session_warning_minutes=30,
+        ))
+        assert form.validate() is False
+        assert form.session_warning_minutes.errors
+
+    def test_rejects_raw_retention_not_less_than_result_retention(self, app):
+        form = SystemSettingsForm(data=_default_form_data(
+            log_pull_raw_retention_days=30, log_pull_result_retention_days=30,
+        ))
+        assert form.validate() is False
+        assert form.log_pull_raw_retention_days.errors
+
+    def test_rejects_out_of_range_values(self, app):
+        form = SystemSettingsForm(data=_default_form_data(
+            session_lifetime_minutes=99999, waas_api_timeout=500,
+        ))
+        assert form.validate() is False
+        assert form.session_lifetime_minutes.errors
+        assert form.waas_api_timeout.errors
+
+    def test_rejects_password_minimum_below_eight(self, app):
+        form = SystemSettingsForm(data=_default_form_data(password_min_length=4))
+        assert form.validate() is False
+        assert form.password_min_length.errors
+
+    def test_accepts_a_fully_valid_submission(self, app):
+        """A sanity check that the defaults themselves pass -- so a failure
+        in any test above is the bound under test, not a bad baseline."""
+        form = SystemSettingsForm(data=_default_form_data())
+        assert form.validate() is True
+
+    def test_rejects_bad_public_base_url(self, app):
+        form = SystemSettingsForm(data=_default_form_data(
+            public_base_url='http://portal.waaslab.com',
+        ))
+        assert form.validate() is False
+        assert form.public_base_url.errors
+
+
+class TestSystemSettingsFormChangedValues:
+    """Task 9: `changed_values()` diffs the submission against the current
+    effective value, with `mail_password`'s "empty means unchanged" rule on
+    top (Review Focus 5)."""
+
+    def test_empty_mail_password_means_unchanged(self, app, db):
+        settings.set('mail_password', 'hunter2')
+        form = SystemSettingsForm(data=_default_form_data(mail_password=''))
+        assert 'mail_password' not in form.changed_values()
+
+    def test_resubmitting_the_redacted_placeholder_means_unchanged(self, app, db):
+        """Review Focus 5's other half: the form never renders the real
+        password back, only the `REDACTED` sentinel -- a submission that
+        echoes it verbatim must not be stored as the new password."""
+        from app.models import REDACTED
+
+        settings.set('mail_password', 'hunter2')
+        form = SystemSettingsForm(data=_default_form_data(mail_password=REDACTED))
+        assert 'mail_password' not in form.changed_values()
+
+    def test_changed_values_returns_only_what_changed(self, app, db):
+        form = SystemSettingsForm(data=_default_form_data(app_name='Lab Portal'))
+        assert form.changed_values() == {'app_name': 'Lab Portal'}
+
+    def test_changed_values_is_empty_for_an_all_defaults_submission(self, app, db):
+        form = SystemSettingsForm(data=_default_form_data())
+        assert form.changed_values() == {}

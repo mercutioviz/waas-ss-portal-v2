@@ -4,6 +4,18 @@ from wtforms import StringField, PasswordField, BooleanField, SelectField, Submi
 from wtforms.validators import DataRequired, Length, Email, EqualTo, ValidationError, Optional, Regexp, NumberRange
 from flask_wtf.file import FileField, FileAllowed
 
+# Module-scope import, not inside a function: `app.settings_registry` is data
+# only (no Flask, no `app.settings`) and importing it here, at import time,
+# is what lets `SystemSettingsForm` below be built once as a real class, with
+# its fields bound by WTForms' metaclass rather than hand-assigned in
+# `__init__` (which would produce unbound fields WTForms never processes).
+# `app.models` is imported here for the same reason -- it only depends on
+# `app.db` and `app.encryption`, so no cycle. `app.settings` itself is the
+# one import that must stay inside a function (see `_settings_changed_values`
+# below) -- that one genuinely cycles back through this module's callers.
+from app.models import REDACTED
+from app.settings_registry import REGISTRY
+
 
 def _append_password_length_validator(field):
     """Append the administered minimum-length validator to a password field.
@@ -722,3 +734,128 @@ class ApplianceConfigUploadForm(FlaskForm):
                    'class': 'form-control'}
     )
     submit = SubmitField(_l('Analyze configuration'), render_kw={'class': 'btn btn-primary'})
+
+
+def _wrap_setting_validator(check):
+    """Adapt a `Setting.validator` (takes the raw value, raises `ValueError`)
+    into a WTForms field validator (takes `(form, field)`, raises
+    `ValidationError`). Today this is only `validate_public_base_url`."""
+    def _validate(form, field):
+        try:
+            check(field.data)
+        except ValueError as exc:
+            raise ValidationError(str(exc))
+    return _validate
+
+
+def _settings_field_class(value_type):
+    """Map a `Setting.value_type` to the WTForms field class that renders it."""
+    if value_type == 'int':
+        return IntegerField
+    if value_type == 'bool':
+        return BooleanField
+    if value_type == 'encrypted':
+        return PasswordField
+    return StringField
+
+
+def _build_settings_form_attrs():
+    """Build the class-body dict for `SystemSettingsForm`, one field per
+    `REGISTRY` entry.
+
+    Built once, at import time, and handed to `type()` below rather than
+    assigned field-by-field inside `__init__`. WTForms binds fields through
+    its metaclass at class-creation time -- a `setattr(self, key, ...)` in
+    `__init__` produces an `UnboundField` that is never processed, never
+    populated from a submission and never validated. `REGISTRY` is static,
+    so there is also no reason to pay for rebuilding this on every
+    instantiation; doing so would additionally risk the bug Task 5 hit, where
+    a validators list built fresh per instance could end up shared across
+    instances via the class-level `UnboundField` if that construction were
+    ever hoisted back up.
+    """
+    attrs = {}
+    for setting in REGISTRY.values():
+        validators = []
+        if setting.value_type == 'int':
+            validators.append(NumberRange(min=setting.minimum, max=setting.maximum))
+        if setting.validator is not None:
+            validators.append(_wrap_setting_validator(setting.validator))
+
+        field_cls = _settings_field_class(setting.value_type)
+        attrs[setting.key] = field_cls(
+            setting.label,
+            validators=validators,
+            description=setting.help_text,
+        )
+
+    attrs['submit'] = SubmitField(_l('Save Settings'), render_kw={'class': 'btn btn-primary'})
+    return attrs
+
+
+def _settings_form_validate(self, extra_validators=None):
+    """Cross-field rules that no single field's `NumberRange` can express.
+
+    Must call `super().validate(...)` (via `FlaskForm.validate`) first: a
+    field that already failed its own bounds has no business value to
+    compare here, and WTForms 3.2.1's `Form.validate` takes
+    `extra_validators` as a keyword, so this overrides with the same
+    signature rather than a bare `def validate(self)`.
+    """
+    if not FlaskForm.validate(self, extra_validators=extra_validators):
+        return False
+
+    ok = True
+    if self.session_lifetime_minutes.data is not None and self.session_warning_minutes.data is not None:
+        if not (self.session_warning_minutes.data < self.session_lifetime_minutes.data):
+            self.session_warning_minutes.errors.append(
+                _l('The expiry warning must be less than the session lifetime.')
+            )
+            ok = False
+    if self.log_pull_raw_retention_days.data is not None and self.log_pull_result_retention_days.data is not None:
+        if not (self.log_pull_raw_retention_days.data < self.log_pull_result_retention_days.data):
+            self.log_pull_raw_retention_days.errors.append(
+                _l('Raw row retention must be shorter than analysis retention.')
+            )
+            ok = False
+    return ok
+
+
+def _settings_form_changed_values(self):
+    """Every submitted value that differs from the current effective value,
+    keyed by setting key.
+
+    `app.settings` is imported here, not at module scope -- that one
+    genuinely cycles back through this module's own callers (see the note on
+    the module-scope imports above).
+
+    `mail_password` needs its own rule, not just a diff against the current
+    value: `all_effective()` redacts it to the literal `REDACTED` sentinel.
+    Diffing against that sentinel would treat a blank "leave it alone"
+    submission as a change, which must never wipe a working password -- and,
+    separately, must never store the literal sentinel itself as the new
+    password if a form re-submits it verbatim. Both are guarded explicitly
+    here rather than relied on implicitly via equality against whatever
+    `all_effective()` happens to redact to.
+    """
+    from app import settings as app_settings
+
+    current = app_settings.all_effective()
+    changed = {}
+    for key in REGISTRY:
+        field = getattr(self, key)
+        submitted = field.data
+        if key == 'mail_password' and (not submitted or submitted == REDACTED):
+            continue
+        if submitted != current.get(key):
+            changed[key] = submitted
+    return changed
+
+
+_settings_form_attrs = _build_settings_form_attrs()
+_settings_form_attrs['validate'] = _settings_form_validate
+_settings_form_attrs['changed_values'] = _settings_form_changed_values
+
+#: Settings-page form. Built from `REGISTRY` at import time (see
+#: `_build_settings_form_attrs`'s docstring for why), not per-instance.
+SystemSettingsForm = type('SystemSettingsForm', (FlaskForm,), _settings_form_attrs)

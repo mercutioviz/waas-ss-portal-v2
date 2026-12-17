@@ -614,6 +614,18 @@ msgstr "Configuración de endpoints"
 msgid "Create Template"
 msgstr "Crear plantilla"
 
+#: app/forms.py:792
+msgid "Save Settings"
+msgstr "Guardar configuración"
+
+#: app/forms.py:812
+msgid "The expiry warning must be less than the session lifetime."
+msgstr "El aviso de expiración debe ser menor que la duración de la sesión."
+
+#: app/forms.py:818
+msgid "Raw row retention must be shorter than analysis retention."
+msgstr "La retención de filas sin procesar debe ser menor que la retención del análisis."
+
 #: app/routes/accounts.py:48 app/routes/accounts.py:64
 #, python-format
 msgid "Account \"%(name)s\" added successfully."
