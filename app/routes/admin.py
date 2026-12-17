@@ -317,6 +317,42 @@ def storage_reap():
 
 # --- Administered settings --------------------------------------------------
 
+def _csrf_token_is_valid():
+    """Check the `csrf_token` field of a POST that is not a `FlaskForm`.
+
+    `POST /admin/settings` is a real `FlaskForm`, so WTForms validates its
+    token as part of `validate_on_submit()`. The two POSTs here that are not
+    — the per-setting reset and the test email — get nothing for free: this
+    app installs no global `CSRFProtect` (see the note in
+    `app/routes/migration.py`), so a hand-written `<input name="csrf_token">`
+    is decorative unless a route actually checks it. Without this, a forged
+    cross-site POST could reset any setting on this page, which is the first
+    place in the portal where that rewrites app-wide configuration.
+
+    Scoped deliberately to the two routes this feature introduced. Every
+    other non-WTForms POST in the app shares the same gap and needs its own
+    pass; a global `CSRFProtect` added here would change all of them at once,
+    unreviewed.
+
+    Mirrors `CSRFProtect`'s own structure: the `WTF_CSRF_ENABLED` gate lives
+    in its `before_request` wrapper, not in `validate_csrf`, which checks the
+    token unconditionally. Honouring the flag here is what keeps the test
+    suite (`WTF_CSRF_ENABLED = False` under `TestingConfig`) able to post
+    without a token, exactly as it can to a `FlaskForm` route.
+    """
+    from flask import current_app
+    from flask_wtf.csrf import validate_csrf
+    from wtforms import ValidationError
+
+    if not current_app.config.get('WTF_CSRF_ENABLED', True):
+        return True
+    try:
+        validate_csrf(request.form.get('csrf_token'))
+    except ValidationError:
+        return False
+    return True
+
+
 def _settings_audit_details(key, old, new):
     """The audit line for one changed setting.
 
@@ -363,6 +399,13 @@ def settings():
     if form.validate_on_submit():
         before = app_settings.all_effective()
         changed = form.changed_values()
+        # Each key is its own commit (both `settings.set` and `AuditLog.log`
+        # commit), so a save that raises part-way leaves the earlier keys
+        # stored and the rest not. Accepted: every value here has already
+        # passed validation, the audit row is written next to the write it
+        # describes, and a partial save is visible on the page that comes
+        # back. Making it atomic means one transaction across the group
+        # apply hooks too, which is a bigger change than this task.
         for key, value in changed.items():
             app_settings.set(key, value, user_id=current_user.id)
             AuditLog.log(
@@ -395,8 +438,9 @@ def settings():
 def settings_reset():
     """Revert one setting to its registry default by deleting its stored row.
 
-    POST-only with an explicit `csrf_token` field, like the other non-WTForms
-    actions on the storage page. The key arrives in the body rather than the
+    POST-only with an explicit `csrf_token` field, checked here by
+    `_csrf_token_is_valid()` — nothing else in this app checks it for a route
+    that is not a `FlaskForm`. The key arrives in the body rather than the
     URL because every reset button on the page belongs to one small form
     outside the main settings form — HTML forms cannot nest, and the button's
     own `name`/`value` is what names the setting.
@@ -408,6 +452,10 @@ def settings_reset():
     key as well — the template is not the security boundary.
     """
     from app import settings as app_settings
+
+    if not _csrf_token_is_valid():
+        flash(_('That request could not be verified. Please try again.'), 'danger')
+        return redirect(url_for('admin.settings'))
 
     key = request.form.get('key', '')
     setting = REGISTRY.get(key)
@@ -461,10 +509,19 @@ def settings_test_email():
     raises itself, which `except Exception` below would not catch — so it is
     given an explicit `TimeoutError` (an `OSError` subclass) to raise instead,
     which the existing handler already catches.
+
+    Its `csrf_token` field is checked for the same reason the reset route's
+    is — see `_csrf_token_is_valid()`. A forged send is a smaller prize than
+    a forged config change, but it is still an admin's mail relay being used
+    on someone else's say-so.
     """
     import gevent
     from flask_mail import Message
     from app import mail
+
+    if not _csrf_token_is_valid():
+        flash(_('That request could not be verified. Please try again.'), 'danger')
+        return redirect(url_for('admin.settings'))
 
     try:
         msg = Message(

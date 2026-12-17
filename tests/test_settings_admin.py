@@ -906,3 +906,156 @@ class TestSettingsUnsetAccessor:
     def test_unset_raises_on_an_unknown_key(self, app, db):
         with pytest.raises(KeyError):
             settings.unset('no_such_setting')
+
+
+def _csrf_token_from(html, action):
+    """The `csrf_token` value of the standalone form whose action is
+    `action`, scraped the way a browser would use it."""
+    import re
+
+    at = html.index(f'action="{action}"')
+    end = html.index('</form>', at)
+    match = re.search(r'name="csrf_token" value="([^"]+)"', html[at:end])
+    assert match, f'no csrf_token in the form posting to {action}'
+    return match.group(1)
+
+
+class TestSettingsCsrf:
+    """Review round 1, Important 1: `POST /admin/settings` is a real
+    `FlaskForm`, so WTForms checks its token. The two POSTs this feature
+    added that are *not* forms get nothing for free — this app installs no
+    global `CSRFProtect`, so their hidden `csrf_token` input is decorative
+    unless the route checks it. A forged reset rewrites app-wide
+    configuration.
+
+    `WTF_CSRF_ENABLED` is `False` under `TestingConfig`, which is why the
+    rest of the suite can post without a token at all; these tests turn it
+    back on for the one request they make, which is also what proves the
+    route honours the flag rather than ignoring it."""
+
+    def test_reset_rejects_a_post_without_a_csrf_token(self, app, db, logged_in_admin):
+        settings.set('app_name', 'Lab Portal')
+        app.config['WTF_CSRF_ENABLED'] = True
+
+        resp = logged_in_admin.post('/admin/settings/reset', data={'key': 'app_name'})
+
+        assert resp.status_code == 302
+        assert settings.get('app_name') == 'Lab Portal'
+        assert AuditLog.query.filter_by(action='settings_reset').count() == 0
+
+    def test_reset_rejects_a_forged_csrf_token(self, app, db, logged_in_admin):
+        settings.set('app_name', 'Lab Portal')
+        app.config['WTF_CSRF_ENABLED'] = True
+
+        logged_in_admin.post('/admin/settings/reset',
+                             data={'key': 'app_name', 'csrf_token': 'not-a-real-token'})
+
+        assert settings.get('app_name') == 'Lab Portal'
+
+    def test_reset_accepts_the_token_the_page_renders(self, app, db, logged_in_admin):
+        """The other half: the check must not break the real button. The
+        token comes from the page's own reset form, as a browser's would."""
+        settings.set('app_name', 'Lab Portal')
+        app.config['WTF_CSRF_ENABLED'] = True
+
+        html = logged_in_admin.get('/admin/settings').get_data(as_text=True)
+        token = _csrf_token_from(html, '/admin/settings/reset')
+        logged_in_admin.post('/admin/settings/reset',
+                             data={'key': 'app_name', 'csrf_token': token})
+
+        assert settings.get('app_name') == REGISTRY['app_name'].default
+
+    def test_test_email_rejects_a_post_without_a_csrf_token(self, app, db, logged_in_admin,
+                                                              monkeypatch):
+        sent = []
+        monkeypatch.setattr('app.mail.send', lambda msg: sent.append(msg))
+        app.config['WTF_CSRF_ENABLED'] = True
+
+        resp = logged_in_admin.post('/admin/settings/test-email')
+
+        assert resp.status_code == 302
+        assert sent == []
+
+    def test_test_email_accepts_the_token_the_page_renders(self, app, db, logged_in_admin,
+                                                             monkeypatch):
+        sent = []
+        monkeypatch.setattr('app.mail.send', lambda msg: sent.append(msg))
+        app.config['WTF_CSRF_ENABLED'] = True
+
+        html = logged_in_admin.get('/admin/settings').get_data(as_text=True)
+        token = _csrf_token_from(html, '/admin/settings/test-email')
+        logged_in_admin.post('/admin/settings/test-email', data={'csrf_token': token})
+
+        assert len(sent) == 1
+
+
+class TestSettingsNestedFormWiring:
+    """Review round 1, Important 2: the `form="settings-reset"` attribute on
+    each Reset button *is* the nested-form mechanism. Delete it and the
+    button becomes a submit button of the settings form, so clicking Reset
+    would silently save the page instead of resetting the setting — a wrong
+    action that looks like success. Nothing else in the suite notices,
+    because every test posts to the routes directly."""
+
+    def test_every_reset_button_belongs_to_the_reset_form(self, app, db, logged_in_admin):
+        import re
+
+        html = logged_in_admin.get('/admin/settings').get_data(as_text=True)
+        buttons = re.findall(r'<button[^>]*name="key"[^>]*>', html)
+        # One per resettable setting: every registry key except the
+        # encrypted one, which has no reset at all.
+        assert len(buttons) == len([s for s in REGISTRY.values()
+                                     if s.value_type != 'encrypted'])
+        for button in buttons:
+            assert 'form="settings-reset"' in button
+
+    def test_the_reset_form_posts_to_the_reset_route(self, app, db, logged_in_admin):
+        import re
+
+        html = logged_in_admin.get('/admin/settings').get_data(as_text=True)
+        match = re.search(r'<form id="settings-reset"[^>]*>', html)
+        assert match, 'the standalone reset form is missing'
+        assert 'action="/admin/settings/reset"' in match.group(0)
+        assert 'method="post"' in match.group(0)
+
+    def test_the_reset_form_is_not_inside_the_settings_form(self, app, db, logged_in_admin):
+        """HTML forms cannot nest: a browser drops the inner one, and the
+        buttons would fall back to the outer form — the same silent-save
+        failure. Both standalone forms must start after the settings form
+        has closed."""
+        html = logged_in_admin.get('/admin/settings').get_data(as_text=True)
+        settings_form_end = html.index('</form>')
+        assert html.index('id="settings-reset"') > settings_form_end
+        assert html.index('id="settings-test-email"') > settings_form_end
+
+    def test_the_reset_confirm_warns_about_unsaved_changes(self, app, db, logged_in_admin):
+        html = logged_in_admin.get('/admin/settings').get_data(as_text=True)
+        assert 'unsaved changes on this page will be lost' in html.lower()
+        # ...and names the setting it is about to reset.
+        assert 'Reset \\"Minimum password length\\"' in html
+
+
+class TestEncryptedDefaultIsNeverRendered:
+    """Review round 1, Important 3: `mail_password`'s registry default *is*
+    `Config.MAIL_PASSWORD`, so rendering a `Default:` line for it would
+    print the SMTP password on an admin page. The suppression was untested
+    and the test environment masks it — `MAIL_PASSWORD` is unset under
+    `TestingConfig`, so the default renders as `(empty)` and a regression
+    looks identical to correct behaviour. This substitutes a real one."""
+
+    def test_an_encrypted_settings_default_is_not_rendered(self, app, db, logged_in_admin,
+                                                             monkeypatch):
+        import dataclasses
+
+        sentinel = 'env-smtp-password-must-not-render'
+        monkeypatch.setitem(
+            REGISTRY, 'mail_password',
+            dataclasses.replace(REGISTRY['mail_password'], default=sentinel),
+        )
+
+        html = logged_in_admin.get('/admin/settings').get_data(as_text=True)
+
+        assert sentinel not in html
+        # Sanity: a non-encrypted default still renders, so this test fails
+        # for the right reason rather than because nothing rendered at all.
+        assert '<code>480</code>' in html

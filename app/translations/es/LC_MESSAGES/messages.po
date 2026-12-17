@@ -3970,6 +3970,10 @@ msgstr "No hay cambios que guardar."
 msgid "Nothing was saved — please correct the errors below."
 msgstr "No se guardó nada: corrija los errores que aparecen abajo."
 
+#: app/routes/admin.py:458 app/routes/admin.py:519
+msgid "That request could not be verified. Please try again."
+msgstr "No se pudo verificar la solicitud. Inténtelo de nuevo."
+
 #: app/routes/admin.py:415
 msgid "That setting cannot be reset."
 msgstr "Ese ajuste no se puede restablecer."
@@ -4040,9 +4044,13 @@ msgid "Sends a message to your own address using the saved settings above."
 msgstr ""
 "Envía un mensaje a su propia dirección usando los ajustes guardados arriba."
 
-#: app/templates/admin/settings.html:136
-msgid "Reset this setting to its default?"
-msgstr "¿Restablecer este ajuste a su valor predeterminado?"
+#: app/templates/admin/settings.html:82
+msgid ""
+"Reset \"%(label)s\" to its default? Any unsaved changes on this page will "
+"be lost."
+msgstr ""
+"¿Restablecer «%(label)s» a su valor predeterminado? Se perderán los cambios "
+"que no haya guardado en esta página."
 
 #~ msgid "Update Security Config"
 #~ msgstr "Actualizar configuración de seguridad"

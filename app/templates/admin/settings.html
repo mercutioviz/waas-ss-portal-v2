@@ -71,9 +71,25 @@
                             whatever the environment held at startup, so a reset
                             would quietly restore an old password instead of
                             clearing anything. The route refuses the key too. -#}
+                        {#- The confirm lives on the button, not on the shared
+                            form below, so it can name the setting being reset
+                            and warn that a reset navigates away — any edit
+                            made on this page since the last save is discarded.
+                            `|tojson` builds the JS string literal, which is
+                            what makes a label containing a quote (e.g.
+                            '"Remember me" duration') safe here. `|striptags`
+                            runs first and is not cosmetic: Jinja's `_()`
+                            returns Markup under autoescape, so `%(label)s`
+                            is interpolated through `Markup.__mod__` and that
+                            same label arrives as `&#34;Remember me&#34;`.
+                            `striptags` undoes that one escaping pass, and
+                            `tojson` — which escapes `<`, `>`, `&` and quotes
+                            on its way out — is what the browser actually
+                            reads. -#}
                         <button type="submit" form="settings-reset" name="key" value="{{ key }}"
                                 class="btn btn-sm btn-link text-decoration-none p-0 ms-2"
-                                title="{{ _('Reset to default') }}">
+                                title="{{ _('Reset to default') }}"
+                                onclick='return confirm({{ _('Reset "%(label)s" to its default? Any unsaved changes on this page will be lost.', label=setting.label)|striptags|tojson }});'>
                             <i class="bi bi-arrow-counterclockwise"></i> {{ _('Reset') }}
                         </button>
                         {% endif %}
@@ -101,6 +117,10 @@
 
                 <div class="form-text">
                     {{ setting.help_text }}
+                    {#- No `Default:` line for an encrypted setting either:
+                        `mail_password`'s registry default *is*
+                        `Config.MAIL_PASSWORD`, so printing it would put the
+                        SMTP password in a <code> block on this page. -#}
                     {% if setting.value_type != 'encrypted' %}
                     <span class="text-nowrap">{{ _('Default:') }} <code>{{ default_display(setting) }}</code></span>
                     {% endif %}
@@ -132,8 +152,7 @@
 {# Both of these are outside the settings form on purpose: a form cannot
    contain another form, so the buttons above join them with the HTML
    `form` attribute instead. #}
-<form id="settings-reset" method="post" action="{{ url_for('admin.settings_reset') }}"
-      onsubmit="return confirm('{{ _('Reset this setting to its default?') }}');">
+<form id="settings-reset" method="post" action="{{ url_for('admin.settings_reset') }}">
     <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
 </form>
 
