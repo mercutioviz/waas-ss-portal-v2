@@ -7,6 +7,7 @@ from app import create_app, settings
 from app.models import SystemSettings, User, REDACTED
 from app.settings_registry import REGISTRY
 from app.waas_client import WaasClient
+from tests.test_settings_registry import CONFIG_KEYS_NEEDING_TIMEDELTA
 
 
 def test_encrypted_setting_round_trips(app, db):
@@ -170,6 +171,15 @@ def test_waas_client_picks_up_the_administered_timeout(app, db, monkeypatch):
         settings.sync_to_config(app)
         client = WaasClient(api_key='k')
         assert client.default_timeout == 55
+
+
+def test_timedelta_units_cover_exactly_the_classified_keys():
+    # settings._TIMEDELTA_UNITS is a second, independent statement of the
+    # same split tests/test_settings_registry.py pins as authoritative. Tie
+    # them together here: adding a config_key setting to one without the
+    # other must fail a test, not push a bare int where a timedelta was
+    # needed and reproduce the minutes-as-seconds bug silently.
+    assert set(settings._TIMEDELTA_UNITS) == set(CONFIG_KEYS_NEEDING_TIMEDELTA)
 
 
 def test_hook_runs_on_a_request(client, db):

@@ -303,9 +303,9 @@ def create_app(config_name='default'):
 
     # Push administered settings into app.config before anything else this
     # request touches it (a WaasClient built further down reads
-    # WAAS_API_TIMEOUT at construction). Runs every request rather than only
-    # after a save so a change made from another worker process is picked up
-    # here too, not just in the process that handled the save.
+    # WAAS_API_TIMEOUT at construction). Runs every request, rather than only
+    # once at startup, so a save on the settings page takes effect on the
+    # very next request instead of needing a restart.
     @app.before_request
     def sync_administered_settings():
         if request.endpoint == 'static':
