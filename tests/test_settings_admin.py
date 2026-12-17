@@ -345,39 +345,91 @@ class TestMailConfigAppliesAtStartup:
                 _db.drop_all()
 
 
+def navbar_brand_markup(html):
+    """The <a class="navbar-brand ..."> ... </a> element, so a test can
+    assert against the one place a visitor sees on every authenticated page
+    without also being satisfied by, say, the footer."""
+    at = html.index('navbar-brand')
+    start = html.rindex('<a', 0, at)
+    end = html.index('</a>', at) + len('</a>')
+    return html[start:end]
+
+
 class TestPublicBaseUrlValidator:
     """`validate_public_base_url` is not called by `settings.set`/`get` --
     it is here for Task 9's form to call before storing a value. A wrong
     value is a silent security downgrade (see "Hostnames" in CLAUDE.md), so
-    the bar is an absolute https:// URL naming only a host."""
+    the bar is an absolute https:// URL naming only a host (an optional
+    trailing slash aside), with no whitespace and no userinfo -- both ways a
+    stored string can read correctly on the settings page while a browser
+    goes somewhere else."""
 
     @pytest.mark.parametrize('bad', [
-        'http://portal.waaslab.com',        # not https
-        'portal.waaslab.com',               # not absolute
-        'https://portal.waaslab.com/x',     # has a path
+        'http://portal.waaslab.com',             # not https
+        'portal.waaslab.com',                    # not absolute
+        'https://portal.waaslab.com/x',           # has a real path
         '',
         'https://',
+        'https://v2.ssportal.waaslab.com@evil.example',  # userinfo
+        'https://user:pass@evil.example',         # userinfo, with a password
+        'https://ho st',                          # whitespace in the host
+        '  https://portal.example',                # leading whitespace
+        'https://portal.example  ',                # trailing whitespace
+        123,                                       # not a string at all
     ])
     def test_public_base_url_rejects(self, bad):
         with pytest.raises(ValueError):
             validate_public_base_url(bad)
 
+    @pytest.mark.parametrize('good', [
+        'https://v2.ssportal.waaslab.com',
+        'https://v2.ssportal.waaslab.com/',  # bare trailing slash is not a "path"
+        'https://portal.example:8443',
+    ])
+    def test_public_base_url_accepts(self, good):
+        validate_public_base_url(good)
+
     def test_public_base_url_accepts_the_current_default(self):
         validate_public_base_url('https://v2.ssportal.waaslab.com')
 
+    def test_the_setting_actually_carries_this_validator(self):
+        """Nothing else pins `validate_public_base_url` onto the registry
+        entry -- a dropped `validator=` kwarg breaks no other test until
+        Task 9's form tries to call it."""
+        from app.settings_registry import REGISTRY
+        assert REGISTRY['public_base_url'].validator is validate_public_base_url
+
 
 class TestAppNameRendersFromSettings:
-    def test_app_name_renders_from_settings(self, app, db, logged_in_client):
+    def test_app_name_renders_in_the_navbar(self, app, db, logged_in_client):
+        """The navbar brand is the most visible element on every
+        authenticated page; asserting against it specifically (rather than
+        "appears somewhere in the page") is what catches a navbar left
+        hardcoded while the footer gets fixed."""
+        settings.set('app_name', 'Lab Portal')
+        resp = logged_in_client.get('/', follow_redirects=True)
+        html = resp.get_data(as_text=True)
+        assert 'Lab Portal' in navbar_brand_markup(html)
+
+    def test_app_name_renders_in_the_footer(self, app, db, logged_in_client):
         settings.set('app_name', 'Lab Portal')
         resp = logged_in_client.get('/', follow_redirects=True)
         assert 'Lab Portal' in resp.get_data(as_text=True)
 
     def test_app_name_renders_in_scheduled_report_email(self, app, db):
-        """`inject_version` is an app-level context processor (registered
-        under Flask's `None` key), so it is applied by `update_template_context`
-        whether or not a request is in flight -- which is exactly the
-        situation `send_report_email` renders in, from inside a scheduler
-        job with only an app context."""
+        """Proves the `inject_version` context processor's `app_name` key
+        reaches a template rendered via `render_template()` inside only
+        `with app.app_context():` -- the call shape `send_report_email`
+        uses from a scheduler job. This does *not* prove the render happens
+        with no request context at all: pytest-flask's `app` fixture pushes
+        and holds a request context for the duration of every test
+        (`flask.has_request_context()` is already `True` before this test's
+        body runs), so this test cannot distinguish "ran with a request
+        context" from "ran without one." What it does confirm -- per Flask
+        3.1's `Flask.update_template_context` source, which always applies
+        key-`None` context processors regardless of `request` -- is that the
+        processor isn't accidentally scoped to something request-specific
+        that would silently drop it in the real no-request-context case."""
         from flask import render_template
 
         settings.set('app_name', 'Lab Portal')

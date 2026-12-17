@@ -87,24 +87,54 @@ class Setting:
 
 def validate_public_base_url(value: str) -> None:
     """Raise `ValueError` unless `value` is an absolute `https` URL naming
-    only a host -- no path, query or fragment.
+    only a host -- an optional trailing slash is the one exception, no other
+    path, no query, no fragment.
 
     This backs the one setting in the registry where a wrong value is a
     silent security downgrade rather than a visible error (see "Hostnames"
     in `CLAUDE.md`): a URL built from the wrong name routes a recipient
     around the WaaS edge entirely, with nothing failing loudly. `http` is
     rejected outright -- there is no deployment of this portal where the
-    public base URL is legitimately plain HTTP. A path, query or fragment is
-    rejected because `join_public()` appends its own path onto this value;
-    letting one through here would silently double it up.
+    public base URL is legitimately plain HTTP. A path (beyond a bare
+    trailing slash, which `join_public()` already strips with `.rstrip('/')`
+    before appending its own path) or a query or fragment is rejected
+    because none of those can be part of a bare host name -- their presence
+    means the value is not what it claims to be.
+
+    Two more checks exist because each one is a way the stored string can
+    "look right" while a browser goes somewhere else:
+
+    - Surrounding whitespace is rejected. `urlsplit` discards it, so
+      validation would pass, but `_coerce` in `app.settings` stores
+      `str(stored)` verbatim and `join_public` only strips slashes, not
+      whitespace -- a leading/trailing space or newline would survive into
+      the password-reset link this setting exists for and quietly break it.
+    - Userinfo (an `@` in the authority, as in `https://host@evil.example`)
+      is rejected, and so is any other whitespace inside the authority
+      (`https://ho st`). `urlsplit` puts the whole `host@evil.example` in
+      `netloc`, so the string reads as the intended host on the settings
+      page while a browser resolves it as a login to `evil.example` -- the
+      exact "looks right, routes somewhere else" failure this validator
+      exists to catch. (`urlsplit().hostname` would not catch either case:
+      it only lowercases, it does not strip userinfo or spaces out of what
+      it returns for a malformed authority, so comparing it to `netloc`
+      reports them equal.)
     """
+    if not isinstance(value, str):
+        raise ValueError(f'{value!r} must be a string')
+    if value != value.strip():
+        raise ValueError(f'{value!r} must not have leading or trailing whitespace')
     parts = urlsplit(value)
     if parts.scheme != 'https':
         raise ValueError(f'{value!r} must be an absolute https:// URL')
     if not parts.netloc:
         raise ValueError(f'{value!r} must include a host')
-    if parts.path or parts.query or parts.fragment:
-        raise ValueError(f'{value!r} must not have a path, query or fragment')
+    if '@' in parts.netloc:
+        raise ValueError(f'{value!r} must not include userinfo (an "@" before the host)')
+    if any(ch.isspace() for ch in parts.netloc):
+        raise ValueError(f'{value!r} must not have whitespace in the host')
+    if parts.path not in ('', '/') or parts.query or parts.fragment:
+        raise ValueError(f'{value!r} must not have a path beyond a trailing slash, a query or a fragment')
 
 
 #: Group key and display label, in the order the settings page renders them.
@@ -335,7 +365,7 @@ _SETTINGS: list[Setting] = [
         value_type='string',
         default='WaaS Self-Service Portal',
         label='Application name',
-        help_text='Shown in the navbar, page titles and outgoing email.',
+        help_text='Shown in the navbar, the page footer and scheduled report emails.',
         group='branding',
     ),
     Setting(
