@@ -254,7 +254,7 @@ Expected: FAIL — `sync_to_config` not defined.
 
 - [ ] **Step 3: Implement `sync_to_config(app)` and register the hook**
 
-Register as `@app.before_request` next to `resolve_current_account` (`app/__init__.py:283`), returning early for `request.endpoint == 'static'` as that hook does. Call `sync_to_config` once at the end of `create_app()` too, so a `WaasClient` built outside a request (scheduler jobs) sees administered values.
+Register as `@app.before_request` next to `resolve_current_account` (`app/__init__.py:283`), returning early for `request.endpoint == 'static'` as that hook does. Call `sync_to_config` once at the end of `create_app()` too, so a `WaasClient` built outside a request (scheduler jobs) sees administered values — that call must be wrapped in `with app.app_context():`, since `settings.get` needs one. Import `app.settings` *inside* `create_app()`, never at module scope: `app.settings_registry` imports `app.background_tasks`, which does `from app import db`.
 
 - [ ] **Step 4: Run the tests to verify they pass**
 
@@ -352,8 +352,8 @@ The four `Length(min=8, ...)` validators bind at class-definition time, so each 
 
 ```python
 def test_lockout_threshold_is_administered(client, db, user):
-    settings.set('lockout_threshold', 2)
-    ...  # two bad passwords, assert the third attempt is refused as locked
+    settings.set('lockout_threshold', 3)   # 3 is the registered minimum; 2 would fall back to the default
+    ...  # three bad passwords, assert the fourth attempt is refused as locked
 
 def test_lockout_duration_is_administered(client, db, user):
     settings.set('lockout_duration_minutes', 1)
