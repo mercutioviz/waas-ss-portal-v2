@@ -12,7 +12,7 @@ from pathlib import Path
 import pytest
 
 from app import settings
-from app.forms import ChangePasswordForm
+from app.forms import ChangePasswordForm, UserEditForm
 from app.models import User
 from app.settings_registry import REGISTRY
 
@@ -89,3 +89,29 @@ def test_password_minimum_is_administered(app, db):
 
 def test_password_minimum_cannot_be_set_below_eight():
     assert REGISTRY['password_min_length'].minimum == 8
+
+
+def test_password_length_validator_does_not_accumulate_across_instances(app, db):
+    # Length(min=...) binds at class-definition time, so each password-
+    # setting form appends the administered minimum to its field's
+    # validators in __init__. wtforms.Field.__init__ does
+    # `self.validators = validators or self.validators` with no copy, so
+    # the validators list is the *same object* the class-level
+    # UnboundField holds and reuses for every instance. Appending to it in
+    # place would grow that shared list by one validator per instantiation
+    # for the life of the process; this guards against that regression.
+    with app.test_request_context(method='POST', data={
+        'email': 'accumulate@example.com',
+        'role': 'user',
+        'new_password': 'short',
+    }):
+        validator_counts = []
+        error_counts = []
+        for _ in range(3):
+            form = UserEditForm()
+            form.validate()
+            validator_counts.append(len(form.new_password.validators))
+            error_counts.append(len(form.new_password.errors))
+
+        assert validator_counts == [validator_counts[0]] * 3
+        assert error_counts == [1, 1, 1]

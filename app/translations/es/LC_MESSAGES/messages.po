@@ -86,6 +86,10 @@ msgstr "Apellido (opcional)"
 msgid "Password must be at least 8 characters"
 msgstr "La contraseña debe tener al menos 8 caracteres"
 
+#: app/forms.py:25
+msgid "Password must be at least %(min_length)s characters"
+msgstr "La contraseña debe tener al menos %(min_length)s caracteres"
+
 #: app/forms.py:52 app/forms.py:201 app/templates/auth/login.html:30
 msgid "Enter password"
 msgstr "Ingrese contraseña"
