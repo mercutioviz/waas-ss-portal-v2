@@ -221,10 +221,7 @@ def storage():
     import shutil
 
     from flask import current_app
-    from app.background_tasks import (
-        LOG_PULL_RAW_RETENTION_DAYS,
-        LOG_PULL_RESULT_RETENTION_DAYS,
-    )
+    from app import settings
     from app.logpull.preflight import MAX_TOTAL_BYTES
     from app.logpull.store import PullStore, corpus_bytes
     from app.models import LogPull
@@ -245,8 +242,8 @@ def storage():
         corpus_max_bytes=MAX_TOTAL_BYTES,
         disk_free=usage.free,
         disk_total=usage.total,
-        raw_retention_days=LOG_PULL_RAW_RETENTION_DAYS,
-        result_retention_days=LOG_PULL_RESULT_RETENTION_DAYS,
+        raw_retention_days=settings.get('log_pull_raw_retention_days'),
+        result_retention_days=settings.get('log_pull_result_retention_days'),
     )
 
 

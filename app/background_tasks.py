@@ -742,20 +742,24 @@ def _report_to_dict(built):
 
 
 def run_site_profile_cleanup(app) -> int:
-    """Delete SiteProfile rows older than SITE_PROFILE_RETENTION_DAYS.
+    """Delete SiteProfile rows older than the administered retention window.
 
     Runs on a daily APScheduler cron job (see app/__init__.py) and is also
-    exposed as `flask cleanup-site-profiles` for manual invocation.
+    exposed as `flask cleanup-site-profiles` for manual invocation. Defaults
+    to SITE_PROFILE_RETENTION_DAYS; see app.settings_registry for the
+    admin-configurable value.
     """
+    from app import settings
     from app.models import SiteProfile
 
     with app.app_context():
-        cutoff = datetime.utcnow() - timedelta(days=SITE_PROFILE_RETENTION_DAYS)
+        retention_days = settings.get('site_profile_retention_days')
+        cutoff = datetime.utcnow() - timedelta(days=retention_days)
         deleted = SiteProfile.query.filter(SiteProfile.created_at < cutoff) \
             .delete(synchronize_session=False)
         db.session.commit()
         logger.info(f'Site profile cleanup: deleted {deleted} row(s) older than '
-                    f'{SITE_PROFILE_RETENTION_DAYS} days.')
+                    f'{retention_days} days.')
         return deleted
 
 
@@ -840,40 +844,48 @@ def capture_security_metrics(app) -> int:
 
 
 def run_security_metric_cleanup(app) -> int:
-    """Delete SecurityMetricSnapshot rows older than SECURITY_METRIC_RETENTION_DAYS.
+    """Delete SecurityMetricSnapshot rows older than the administered retention window.
 
     Runs on a daily APScheduler cron job (see app/__init__.py) and is also
-    exposed as `flask cleanup-security-metrics` for manual invocation.
+    exposed as `flask cleanup-security-metrics` for manual invocation. Defaults
+    to SECURITY_METRIC_RETENTION_DAYS; see app.settings_registry for the
+    admin-configurable value.
     """
+    from app import settings
     from app.models import SecurityMetricSnapshot
 
     with app.app_context():
-        cutoff = datetime.utcnow() - timedelta(days=SECURITY_METRIC_RETENTION_DAYS)
+        retention_days = settings.get('security_metric_retention_days')
+        cutoff = datetime.utcnow() - timedelta(days=retention_days)
         deleted = SecurityMetricSnapshot.query.filter(SecurityMetricSnapshot.captured_at < cutoff) \
             .delete(synchronize_session=False)
         db.session.commit()
         logger.info(f'Security metric cleanup: deleted {deleted} row(s) older than '
-                    f'{SECURITY_METRIC_RETENTION_DAYS} days.')
+                    f'{retention_days} days.')
         return deleted
 
 
 def run_traffic_hint_cleanup(app) -> int:
-    """Delete AppTrafficSnapshot rows older than TRAFFIC_HINT_RETENTION_DAYS.
+    """Delete AppTrafficSnapshot rows older than the administered retention window.
 
     These are a cache, not a history, and they are refreshed in place while an
     app is being looked at. This sweep exists only to collect rows for apps
     that have been deleted or accounts nobody visits any more — without it the
-    table grows by one row per app ever listed and never shrinks.
+    table grows by one row per app ever listed and never shrinks. Defaults to
+    TRAFFIC_HINT_RETENTION_DAYS; see app.settings_registry for the
+    admin-configurable value.
     """
+    from app import settings
     from app.models import AppTrafficSnapshot
 
     with app.app_context():
-        cutoff = datetime.utcnow() - timedelta(days=TRAFFIC_HINT_RETENTION_DAYS)
+        retention_days = settings.get('traffic_hint_retention_days')
+        cutoff = datetime.utcnow() - timedelta(days=retention_days)
         deleted = AppTrafficSnapshot.query.filter(AppTrafficSnapshot.captured_at < cutoff) \
             .delete(synchronize_session=False)
         db.session.commit()
         logger.info(f'Traffic hint cleanup: deleted {deleted} row(s) older than '
-                    f'{TRAFFIC_HINT_RETENTION_DAYS} days.')
+                    f'{retention_days} days.')
         return deleted
 
 
@@ -900,6 +912,7 @@ def run_log_pull(app, pull_id: int, session_id: str) -> None:
     landing mid-pull — leaves either a terminal status or `interrupted` with
     the partial data intact and resumable.
     """
+    from app import settings
     from app.logpull.runner import DiskAborted, PullRunner
     from app.logpull.windows import Cancelled, Window
     from app.models import LogPull
@@ -927,7 +940,8 @@ def run_log_pull(app, pull_id: int, session_id: str) -> None:
             pull.status = LogPull.STATUS_RUNNING
             pull.started_at = datetime.utcnow()
             pull.phase = LogPull.PHASE_COUNTING
-            pull.raw_expires_at = datetime.utcnow() + timedelta(days=LOG_PULL_RAW_RETENTION_DAYS)
+            pull.raw_expires_at = datetime.utcnow() + timedelta(
+                days=settings.get('log_pull_raw_retention_days'))
             db.session.commit()
             emit(pull.to_dict())
 
@@ -1641,14 +1655,18 @@ def run_log_pull_cleanup(app) -> int:
     life; the aggregates and report are kilobytes and should outlive them.
     Splitting the two is what makes a 3-day raw retention safe — the pull
     stays visible and its report still opens afterwards, just marked as
-    having expired raw data.
+    having expired raw data. The result window is administered (defaults to
+    LOG_PULL_RESULT_RETENTION_DAYS; see app.settings_registry); raw expiry is
+    set per-pull at collection time in run_log_pull.
     """
+    from app import settings
     from app.logpull.store import PullStore
     from app.models import LogPull
 
     with app.app_context():
         freed = 0
         now = datetime.utcnow()
+        result_retention_days = settings.get('log_pull_result_retention_days')
 
         raw_due = LogPull.query.filter(
             LogPull.raw_deleted.is_(False),
@@ -1663,7 +1681,7 @@ def run_log_pull_cleanup(app) -> int:
             pull.raw_deleted = True
             pull.bytes_on_disk = PullStore(app.instance_path, pull.id).size_bytes()
 
-        result_cutoff = now - timedelta(days=LOG_PULL_RESULT_RETENTION_DAYS)
+        result_cutoff = now - timedelta(days=result_retention_days)
         old = LogPull.query.filter(
             LogPull.created_at < result_cutoff,
             LogPull.status.notin_(LogPull.ACTIVE_STATUSES),
