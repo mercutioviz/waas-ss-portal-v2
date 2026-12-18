@@ -222,12 +222,22 @@ settings (`site_profile_retention_days` and siblings) default by *referencing*
 the constants in `app/background_tasks.py`, so the registry and the code
 cannot disagree. `session_lifetime_minutes` does not: the registry's default
 is `480`, but `config.py:31` still has `PERMANENT_SESSION_LIFETIME =
-timedelta(minutes=30)` as a literal. In practice that literal is only the
-pre-sync fallback — `sync_to_config()` overwrites it from the registry's
-effective value on every request, so it is live only if the `system_settings`
-read itself fails, in which case sessions revert to the old 30-minute
-behaviour. Whether to change that literal to match is a decision for the
-final branch review, not something resolved here.
+timedelta(minutes=30)` as a literal, with nothing tying the two together.
+That literal is only in force until the first successful sync: the boot-time
+call in `create_app()` (`app/__init__.py:496`) overwrites it with the
+registry's effective value before the app serves any request, so by steady
+state `app.config` already holds 480. It stays live past boot only under
+`SKIP_DB_INIT=1` (tests, `flask db upgrade`), where that call is skipped and
+the first real request's `before_request` hook (`app/__init__.py:321-336`)
+does the first sync instead, or if the boot-time sync itself raises. A later
+per-request read failure does **not** revert sessions to 30 minutes — that
+hook's `except SQLAlchemyError` deliberately leaves `app.config` holding
+whatever it last synced to (its own comment says so), not the `config.py`
+literal. So the drift is a documentation hazard — a future editor changing
+the registry default without touching `config.py:31` leaves a stale number
+sitting in the file — rather than something that can resurface at runtime.
+Whether to change that literal to match is a decision for the final branch
+review, not something resolved here.
 
 ### Probe identity (`app/probe_identity.py`)
 
