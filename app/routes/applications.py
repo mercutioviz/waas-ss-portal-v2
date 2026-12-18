@@ -444,6 +444,23 @@ def security_config(account_id, app_id):
     except WaasApiError as e:
         logger.warning('Skipping recommendations for %s: %s', app_id, e)
 
+    # PoC mode card — degrades to "unavailable" rather than taking the page
+    # down, same as the recommendations panel above.
+    from app import poc_mode as pm
+
+    poc = None
+    try:
+        policies = pm.normalize_policies(client.get_violation_response_policies(app_id))
+        classified = pm.classify_policies(policies)
+        poc = {
+            'snapshot': pm.active_snapshot(account.id, app_id),
+            'to_change': classified['to_change'],
+            'geoip': classified['geoip'],
+            'geoip_status': pm.geoip_status(policies),
+        }
+    except WaasApiError as e:
+        logger.warning('Skipping PoC mode card for %s: %s', app_id, e)
+
     return render_template(
         'applications/security.html',
         account=account,
@@ -452,6 +469,8 @@ def security_config(account_id, app_id):
         app_id=app_id,
         security_curl=security_curl,
         recommendations=recommendations,
+        poc=poc,
+        can_write_account=can_write(perm),
     )
 
 

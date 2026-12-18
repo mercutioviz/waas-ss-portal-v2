@@ -239,3 +239,39 @@ class TestPermissions:
         resp = client.post(_enable_url(account))
         assert resp.status_code == 302
         assert '/auth/login' in resp.headers['Location']
+
+
+class TestSecurityPageCard:
+    def _url(self, account, app_id='app-1.example.com'):
+        return f'/applications/{account.id}/{app_id}/security'
+
+    def test_offers_to_turn_poc_mode_on(self, logged_in_client, account, monkeypatch):
+        _stub(monkeypatch, StubClient())
+        resp = logged_in_client.get(self._url(account))
+
+        assert resp.status_code == 200
+        assert _enable_url(account).encode() in resp.data
+
+    def test_shows_poc_mode_on_with_who_turned_it_on(self, logged_in_client, account, user, monkeypatch):
+        _stub(monkeypatch, StubClient())
+        logged_in_client.post(_enable_url(account), follow_redirects=True)
+
+        resp = logged_in_client.get(self._url(account))
+        assert _disable_url(account).encode() in resp.data
+        assert _enable_url(account).encode() not in resp.data
+        assert user.username.encode() in resp.data
+
+    def test_survives_a_policy_read_failure(self, logged_in_client, account, monkeypatch):
+        _stub(monkeypatch, StubClient(read_error=WaasApiError('policies unavailable')))
+        resp = logged_in_client.get(self._url(account))
+
+        assert resp.status_code == 200
+        assert _enable_url(account).encode() not in resp.data
+        assert _disable_url(account).encode() not in resp.data
+
+    def test_warns_on_the_page_when_geoip_is_not_enforcing(self, logged_in_client, account, monkeypatch):
+        _stub(monkeypatch, StubClient(policies=[XSS, SQLI]))
+        resp = logged_in_client.get(self._url(account))
+
+        assert resp.status_code == 200
+        assert b'No GeoIP policy' in resp.data
