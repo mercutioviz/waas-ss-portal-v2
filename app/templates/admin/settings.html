@@ -28,6 +28,52 @@
 {%- endif -%}
 {%- endmacro %}
 
+{#
+    Errors that belong to no registry field, and so have nowhere to go in the
+    per-setting loop below: the CSRF token's, and any form-level error
+    (WTForms files those under the `None` key of `form.errors`).
+
+    Without this the commonest failure on this page is invisible. The token
+    expires after `WTF_CSRF_TIME_LIMIT`, an hour by default, and a page left
+    open that long is the normal case here — this feature ships an
+    eight-hour session precisely so admins can leave tabs open. The save
+    would come back flashing "Nothing was saved" with no error anywhere on
+    the page. A raw "The CSRF token has expired." would not help much
+    either, so the token's own errors are replaced by a line that says what
+    to do about it.
+
+    Rendered twice (top of the form and beside Save) on purpose: the page is
+    several screens long and the admin is at the bottom when they click Save.
+
+    Reads through `form.errors` rather than `form.csrf_token.errors`: with
+    `WTF_CSRF_ENABLED` false — which is how the whole test suite posts, and
+    how a deployment that turned CSRF off would run — flask-wtf never adds
+    the field at all, and naming it would make this macro raise an
+    UndefinedError on a page that has no error to show.
+#}
+{% macro form_level_errors(form, registry) -%}
+{%- set csrf_errors = form.errors.get('csrf_token') -%}
+{%- set ns = namespace(other=[]) -%}
+{%- for name, errors in form.errors.items() -%}
+{%- if name != 'csrf_token' and name not in registry -%}
+{%- set ns.other = ns.other + errors -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if csrf_errors or ns.other %}
+<div class="alert alert-danger" role="alert">
+    <i class="bi bi-exclamation-triangle"></i>
+    {% if csrf_errors %}
+    {{ _('The security token for this page is no longer valid, usually because '
+         'the page was left open for more than an hour. Nothing was saved. '
+         'Reload this page and make your changes again.') }}
+    {% endif %}
+    {% for error in ns.other %}
+    <div>{{ error }}</div>
+    {% endfor %}
+</div>
+{%- endif %}
+{%- endmacro %}
+
 {% macro apply_badge(setting) -%}
 {%- if setting.apply_mode == 'restart' -%}
 <span class="badge bg-warning text-dark">{{ _('Restart required') }}</span>
@@ -54,6 +100,7 @@
 
 <form method="post">
     {{ form.hidden_tag() }}
+    {{ form_level_errors(form, registry) }}
 
     {% for group_key, group_label in groups %}
     <div class="card mb-4">
@@ -145,6 +192,7 @@
     {% endfor %}
 
     <div class="mb-5">
+        {{ form_level_errors(form, registry) }}
         {{ form.submit(class='btn btn-primary') }}
     </div>
 </form>

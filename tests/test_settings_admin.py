@@ -1139,3 +1139,58 @@ class TestTemplateSettingsDegradeRatherThanFail:
 
         assert resp.status_code == 500
         assert 'Server Error' in resp.get_data(as_text=True)
+
+
+class TestSettingsFormLevelErrorsAreVisible:
+    """Final review, Important 2: the page rendered only per-registry-key
+    `field.errors`, so an error belonging to no registry field — the CSRF
+    token's above all — had nowhere to go. An admin whose token had expired
+    got "Nothing was saved" with no error anywhere on the page and no way to
+    tell what to do about it.
+
+    This branch makes that the normal case rather than an edge one: it ships
+    a 480-minute session precisely so people can leave tabs open, while
+    `WTF_CSRF_TIME_LIMIT` is unset and flask-wtf's default expires the token
+    after an hour."""
+
+    message = ('The security token for this page is no longer valid, usually '
+               'because the page was left open for more than an hour. Nothing '
+               'was saved. Reload this page and make your changes again.')
+
+    def _post_with_a_bad_token(self, app, logged_in_admin, token):
+        app.config['WTF_CSRF_ENABLED'] = True
+        data = {'app_name': 'Lab Portal'}
+        if token is not None:
+            data['csrf_token'] = token
+        resp = logged_in_admin.post('/admin/settings', data=data)
+        assert resp.status_code == 200
+        return resp.get_data(as_text=True)
+
+    @pytest.mark.parametrize('token', [None, 'expired-or-forged-token'])
+    def test_an_invalid_csrf_token_produces_a_visible_actionable_error(
+            self, app, db, logged_in_admin, token):
+        html = self._post_with_a_bad_token(app, logged_in_admin, token)
+
+        assert self.message in html
+        # Nothing was saved, so the page must not imply otherwise.
+        assert settings.get('app_name') == REGISTRY['app_name'].default
+
+    def test_the_error_is_rendered_where_the_admin_is_looking(self, app, db,
+                                                                logged_in_admin):
+        """Once at the top of the form and once beside Save: the page is
+        several screens long, and the admin is at the bottom of it when the
+        save they just clicked comes back."""
+        html = self._post_with_a_bad_token(app, logged_in_admin, None)
+
+        first_card = html.index('<div class="card mb-4">')
+        submit = html.index('name="submit"')
+        assert html.index(self.message) < first_card
+        assert first_card < html.rindex(self.message) < submit
+
+    def test_a_valid_submission_renders_no_form_level_error(self, app, db,
+                                                              logged_in_admin):
+        """The other half: the banner must not appear on a page that has no
+        form-level error to report."""
+        html = logged_in_admin.get('/admin/settings').get_data(as_text=True)
+
+        assert self.message not in html

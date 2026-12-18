@@ -4019,6 +4019,16 @@ msgstr ""
 "predeterminado, de modo que el ajuste sigue el predeterminado si una versión "
 "posterior lo cambia."
 
+#: app/templates/admin/settings.html:48
+msgid ""
+"The security token for this page is no longer valid, usually because the "
+"page was left open for more than an hour. Nothing was saved. Reload this "
+"page and make your changes again."
+msgstr ""
+"El token de seguridad de esta página ya no es válido, normalmente porque la "
+"página estuvo abierta más de una hora. No se guardó nada. Vuelva a cargar "
+"esta página y haga sus cambios de nuevo."
+
 #: app/templates/admin/settings.html:76
 msgid "Reset to default"
 msgstr "Restablecer al valor predeterminado"

@@ -75,8 +75,16 @@ the one that actually mattered.
   Closing that gap app-wide is its own job.
 - **The CSRF token expires after an hour** (flask-wtf's `WTF_CSRF_TIME_LIMIT`
   default of 3600 seconds, not overridden here), so a settings page left open
-  longer gives "That request could not be verified" on Reset or Send test
-  email until the page is reloaded.
+  longer has to be reloaded before anything on it can be submitted. This
+  affects **all three** of the page's actions, Save included —
+  `SystemSettingsForm` is a `FlaskForm`, so WTForms checks its token as part
+  of `validate_on_submit()`. Reset and Send test email flash "That request
+  could not be verified"; Save re-renders the page with a banner at the top
+  of the form and beside the Save button saying the token is no longer valid
+  and to reload. Nothing is saved either way, and nothing is lost but the
+  edits made since the page was opened. Raising the limit is an app-wide
+  change affecting every form in the portal, so it is deliberately not made
+  here.
 
 ### Fixed — Every scheduled job was running twice
 
