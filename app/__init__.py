@@ -28,6 +28,15 @@ socketio = SocketIO()
 # Set by gunicorn.conf.py, which the arbiter loads before it preloads the app.
 SCHEDULER_DEFER_ENV = 'WAAS_SCHEDULER_DEFERRED'
 
+#: The administered settings `inject_version` puts in every template context.
+#: Named here rather than inline so the degrade path below cannot fall out of
+#: step with the read path above it.
+_TEMPLATE_SETTING_KEYS = (
+    'session_lifetime_minutes',
+    'session_warning_minutes',
+    'app_name',
+)
+
 
 def scheduler_start_is_deferred():
     """True when this process must register jobs but not start the scheduler.
@@ -265,16 +274,39 @@ def create_app(config_name='default'):
         administered app name available to all templates (and to templates
         rendered outside a request, e.g. scheduled report emails -- this is
         an app-level context processor, registered under the `None` key that
-        Flask's `update_template_context` always applies, request or not)."""
+        Flask's `update_template_context` always applies, request or not).
+
+        The three settings reads degrade to their registry defaults the same
+        way `sync_administered_settings` below does, and for a stronger
+        reason: a context processor runs on *every* render, including the one
+        `handle_500` does. Letting a settings-table read raise here would
+        take down every page and then the error page with it -- the second
+        failure happens inside error handling, so the visitor gets a bare
+        WSGI failure rather than `errors/500.html`. Real triggers are the
+        table missing on a fresh deploy, SQLite `database is locked` under a
+        long log pull, and a full disk.
+        """
         from config import VERSION
 
+        from sqlalchemy.exc import SQLAlchemyError
+
         from app import settings
+        from app.settings_registry import REGISTRY
+        try:
+            administered = {key: settings.get(key) for key in _TEMPLATE_SETTING_KEYS}
+        except SQLAlchemyError:
+            # No `exc_info`: on a request, `sync_administered_settings` has
+            # already logged this failure with its traceback, and this line
+            # runs once per render rather than once per request.
+            app.logger.warning(
+                'Could not read administered settings for this render; '
+                'using registry defaults')
+            administered = {key: REGISTRY[key].default for key in _TEMPLATE_SETTING_KEYS}
+
         return {
             'app_version': VERSION,
             'today_date': datetime.utcnow().date(),
-            'session_lifetime_minutes': settings.get('session_lifetime_minutes'),
-            'session_warning_minutes': settings.get('session_warning_minutes'),
-            'app_name': settings.get('app_name'),
+            **administered,
         }
 
     # Context processor to inject locale into all templates

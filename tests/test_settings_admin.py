@@ -1059,3 +1059,83 @@ class TestEncryptedDefaultIsNeverRendered:
         # Sanity: a non-encrypted default still renders, so this test fails
         # for the right reason rather than because nothing rendered at all.
         assert '<code>480</code>' in html
+
+
+def _drop_the_settings_table(app, db):
+    """Reproduce a settings-table read failure the way the reviewer did.
+
+    Dropping the table is the cheapest faithful stand-in for the real
+    triggers — the table missing on a fresh deploy, SQLite `database is
+    locked` under a long log pull, a full disk — because all of them surface
+    the same way: `SystemSettings.query` raises an `SQLAlchemyError` out of
+    `app.settings.get`.
+
+    The cache is cleared afterwards so the reads that follow actually hit the
+    (now missing) table instead of being answered from `app.extensions`.
+    """
+    from sqlalchemy import text
+
+    db.session.execute(text('DROP TABLE system_settings'))
+    db.session.commit()
+    settings.clear_cache(app)
+
+
+class TestTemplateSettingsDegradeRatherThanFail:
+    """Final review, Important 1: `inject_version` reads three settings on
+    every render, and until this fix it did so unguarded — unlike its
+    neighbour `sync_administered_settings`, which catches `SQLAlchemyError`
+    on purpose so a bad read degrades instead of failing.
+
+    A context processor is the worst place to let that raise: it takes down
+    every page, and then the 500 handler's own render re-enters it and
+    raises again, so the visitor gets a bare WSGI failure instead of an
+    error page. `inject_version` touched no database at all before this
+    branch, so this was a regression the branch introduced."""
+
+    def test_the_three_template_settings_fall_back_to_their_defaults(self, app, db):
+        from flask import render_template_string
+
+        # Stored values first: the assertion below is that the page falls
+        # back to the *registry* defaults, not that it serves a stale cache.
+        settings.set('app_name', 'Lab Portal')
+        settings.set('session_lifetime_minutes', 123)
+        settings.set('session_warning_minutes', 7)
+        _drop_the_settings_table(app, db)
+
+        with app.test_request_context('/'):
+            rendered = render_template_string(
+                '{{ app_name }}|{{ session_lifetime_minutes }}|{{ session_warning_minutes }}')
+
+        assert rendered == '|'.join(str(REGISTRY[key].default) for key in (
+            'app_name', 'session_lifetime_minutes', 'session_warning_minutes'))
+
+    def test_a_page_still_renders(self, app, db, client):
+        settings.set('app_name', 'Lab Portal')
+        _drop_the_settings_table(app, db)
+
+        resp = client.get('/auth/login')
+
+        assert resp.status_code == 200
+        html = resp.get_data(as_text=True)
+        assert REGISTRY['app_name'].default in html
+        assert 'Lab Portal' not in html
+
+    def test_the_error_page_itself_still_renders(self, app, db, client):
+        """The second half of the failure, and the one that leaves nothing
+        for the user to read: `handle_500` renders `errors/500.html`, which
+        extends `base.html` and so goes back through the same context
+        processor. If that raises, the exception escapes error handling
+        entirely and gunicorn returns a bare WSGI failure."""
+        @app.route('/_raises_for_the_test')
+        def _raises_for_the_test():
+            raise RuntimeError('boom')
+
+        # TESTING re-raises instead of invoking the 500 handler; this test is
+        # about the handler, so let it run as it does in production.
+        app.config['PROPAGATE_EXCEPTIONS'] = False
+        _drop_the_settings_table(app, db)
+
+        resp = client.get('/_raises_for_the_test')
+
+        assert resp.status_code == 500
+        assert 'Server Error' in resp.get_data(as_text=True)
