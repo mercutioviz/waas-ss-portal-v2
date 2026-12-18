@@ -28,6 +28,7 @@ RESOURCE_TYPE_LABELS = {
     'server_update': 'Server Update',
     'endpoint_update': 'Endpoint Update',
     'fp_url_allow_create': 'FP URL Allow Rule',
+    'poc_mode_enable': 'PoC Mode',
 }
 
 RESOURCE_TYPE_BADGES = {
@@ -40,6 +41,7 @@ RESOURCE_TYPE_BADGES = {
     'server_update': 'bg-secondary',
     'endpoint_update': 'bg-secondary',
     'fp_url_allow_create': 'bg-success',
+    'poc_mode_enable': 'bg-danger',
 }
 
 

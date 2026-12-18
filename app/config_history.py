@@ -7,6 +7,7 @@ from datetime import datetime
 from app import db
 from app.models import ConfigSnapshot, AuditLog
 from app.config_apply import apply_config, apply_succeeded, apply_error_summary
+from app.poc_mode import all_succeeded, error_summary, restore_policies
 from app.waas_client import WaasApiError
 
 IMPORT_REPLAY_TYPES = {'template_apply', 'raw_config_apply', 'template_bulk_apply', 'raw_config_bulk_apply'}
@@ -71,6 +72,18 @@ def revert_snapshot(snapshot, client, user_id):
         if not rule_name:
             raise ValueError('Snapshot has no recorded rule name — cannot revert.')
         client.delete_url_access_rule(app_id, rule_name)
+
+    elif snapshot.resource_type == 'poc_mode_enable':
+        # Turning PoC mode off *is* this revert — the security page's Off
+        # button and the config-history revert button run this same code, so
+        # they cannot drift apart. Blind replay: whatever a managed policy
+        # looks like now, it goes back to what was recorded at turn-on.
+        recorded = payload_before.get('policies') or []
+        if not recorded:
+            raise ValueError('This PoC mode snapshot has no recorded policies — cannot revert.')
+        results = restore_policies(client, app_id, recorded)
+        if not all_succeeded(results):
+            raise WaasApiError(f'Revert failed: {error_summary(results)}')
 
     else:
         raise ValueError(f'Unknown resource_type "{snapshot.resource_type}" — cannot revert.')
