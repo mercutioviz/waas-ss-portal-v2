@@ -152,15 +152,21 @@ class TestEnable:
 
         assert len(stub.patched) == 2
         assert len(_snapshots()) == 1
-        assert b'GeoIP' in resp.data
+        assert b'No GeoIP policy was found on this application, so nothing is enforcing' in resp.data
 
     def test_warns_when_geoip_is_present_but_not_enforcing(self, logged_in_client, account, monkeypatch):
         geo_off = {'name': 'GeoIP Policy Matched(342)', 'action': 'Allow and Log'}
         _stub(monkeypatch, StubClient(policies=[geo_off, XSS]))
         resp = logged_in_client.post(_enable_url(account), follow_redirects=True)
 
-        assert b'GeoIP' in resp.data
+        assert b'The GeoIP policy is not set to block, so nothing is enforcing' in resp.data
         assert len(_snapshots()) == 1
+
+    def test_does_not_warn_when_geoip_is_enforcing(self, logged_in_client, account, monkeypatch):
+        _stub(monkeypatch, StubClient())
+        resp = logged_in_client.post(_enable_url(account), follow_redirects=True)
+
+        assert b'nothing is enforcing' not in resp.data
 
     def test_refuses_when_poc_mode_is_already_on(self, logged_in_client, account, user, monkeypatch):
         ConfigSnapshot.record(
@@ -269,9 +275,70 @@ class TestSecurityPageCard:
         assert _enable_url(account).encode() not in resp.data
         assert _disable_url(account).encode() not in resp.data
 
-    def test_warns_on_the_page_when_geoip_is_not_enforcing(self, logged_in_client, account, monkeypatch):
+    def test_warns_on_the_page_when_geoip_is_missing(self, logged_in_client, account, monkeypatch):
         _stub(monkeypatch, StubClient(policies=[XSS, SQLI]))
         resp = logged_in_client.get(self._url(account))
 
         assert resp.status_code == 200
-        assert b'No GeoIP policy' in resp.data
+        assert b'No GeoIP policy was found on this application. With PoC mode on' in resp.data
+
+    def test_warns_on_the_page_when_geoip_is_not_enforcing(self, logged_in_client, account, monkeypatch):
+        geo_off = {'name': 'GeoIP Policy Matched(342)', 'action': 'Allow and Log'}
+        _stub(monkeypatch, StubClient(policies=[geo_off, XSS]))
+        resp = logged_in_client.get(self._url(account))
+
+        assert resp.status_code == 200
+        assert b'The GeoIP policy is not set to block. With PoC mode on' in resp.data
+
+    def test_shows_no_warning_when_geoip_is_enforcing(self, logged_in_client, account, monkeypatch):
+        _stub(monkeypatch, StubClient())
+        resp = logged_in_client.get(self._url(account))
+
+        assert b'With PoC mode on, nothing would enforce' not in resp.data
+
+
+class TestStateAfterDisable:
+    """The bug this class exists for: revert_snapshot mints a NEW snapshot
+    carrying the original resource_type with reverted_at NULL. If PoC mode's
+    "am I on?" predicate counts that row, turning PoC mode off leaves the page
+    claiming it is still on — and the Off button then re-flips every policy to
+    Allow and Log while flashing that it restored them."""
+
+    def test_poc_mode_reads_as_off_after_disable(self, logged_in_client, account, monkeypatch):
+        from app.poc_mode import active_snapshot
+
+        _stub(monkeypatch, StubClient())
+        logged_in_client.post(_enable_url(account), follow_redirects=True)
+        logged_in_client.post(_disable_url(account), follow_redirects=True)
+
+        assert active_snapshot(account.id, 'app-1.example.com') is None
+
+    def test_security_page_offers_enable_again_after_disable(self, logged_in_client, account, monkeypatch):
+        _stub(monkeypatch, StubClient())
+        logged_in_client.post(_enable_url(account), follow_redirects=True)
+        logged_in_client.post(_disable_url(account), follow_redirects=True)
+
+        resp = logged_in_client.get(f'/applications/{account.id}/app-1.example.com/security')
+        assert _enable_url(account).encode() in resp.data
+        assert _disable_url(account).encode() not in resp.data
+
+    def test_disable_twice_does_not_re_flip_the_policies(self, logged_in_client, account, monkeypatch):
+        stub = _stub(monkeypatch, StubClient())
+        logged_in_client.post(_enable_url(account), follow_redirects=True)
+        logged_in_client.post(_disable_url(account), follow_redirects=True)
+        stub.patched.clear()
+
+        logged_in_client.post(_disable_url(account), follow_redirects=True)
+        assert stub.patched == []
+
+    def test_enable_works_again_after_a_full_cycle(self, logged_in_client, account, monkeypatch):
+        stub = _stub(monkeypatch, StubClient())
+        logged_in_client.post(_enable_url(account), follow_redirects=True)
+        logged_in_client.post(_disable_url(account), follow_redirects=True)
+        stub.patched.clear()
+
+        logged_in_client.post(_enable_url(account), follow_redirects=True)
+        assert stub.patched == [
+            ('XSS(102)', {'action': 'Allow and Log'}),
+            ('SQLi(101)', {'action': 'Allow and Log'}),
+        ]

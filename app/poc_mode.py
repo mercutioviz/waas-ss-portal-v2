@@ -40,13 +40,22 @@ def active_snapshot(account_id, app_id):
     PoC mode has no state of its own: it is on exactly when an unreverted
     ``poc_mode_enable`` snapshot exists. One source of truth, and the
     config-history revert button turns it off just as the security page does.
+
+    ``reverted_from_id`` is part of the predicate, not decoration.
+    ``revert_snapshot`` records the undo as a *new* snapshot carrying the
+    original ``resource_type`` with ``reverted_at`` still NULL — so without
+    this clause the act of turning PoC mode off would immediately re-assert
+    that it was on, and pressing Off again would flip every policy back to
+    Allow and Log while flashing that it had restored them. Only a row that
+    reverts nothing is an enable.
     """
     from app.models import ConfigSnapshot
 
     return (
         ConfigSnapshot.query
         .filter_by(account_id=account_id, app_id=app_id,
-                   resource_type='poc_mode_enable', reverted_at=None)
+                   resource_type='poc_mode_enable', reverted_at=None,
+                   reverted_from_id=None)
         .order_by(ConfigSnapshot.created_at.desc())
         .first()
     )
