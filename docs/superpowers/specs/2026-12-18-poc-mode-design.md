@@ -123,8 +123,16 @@ looked when on was pressed.
 ### State
 
 PoC mode is **on** for an application iff a `poc_mode_enable` `ConfigSnapshot`
-exists for that `(account_id, app_id)` with `reverted_at IS NULL`. There is no
-new model and no second source of truth.
+exists for that `(account_id, app_id)` with `reverted_at IS NULL` **and
+`reverted_from_id IS NULL`**. There is no new model and no second source of
+truth.
+
+That second clause is load-bearing, and the first draft of this spec omitted
+it. `revert_snapshot` records an undo as a *new* snapshot carrying the original
+`resource_type` with `reverted_at` still NULL — so without it, turning PoC mode
+off re-asserts that PoC mode is on, and pressing Off again flips every policy
+back to `Allow and Log` while reporting that it restored them. Only a row that
+reverts nothing is an enable.
 
 Turning off *is* `revert_snapshot()`. The revert button on the config-history
 detail page and the Off button on the security page run the same code and
