@@ -18,6 +18,8 @@ way ``app/config_apply.py`` does it, so the logic stays testable without an app
 context.
 """
 
+from app.waas_client import WaasApiError
+
 #: The GeoIP policy, by name and by the attack-action id its name ends with.
 GEOIP_POLICY_NAME = 'GeoIP Policy Matched(342)'
 GEOIP_POLICY_SUFFIX = '(342)'
@@ -30,6 +32,66 @@ BLOCKING_ACTIONS = frozenset({'Protect and Log', 'Protect with no Log'})
 
 #: What a blocking policy becomes while PoC mode is on.
 POC_ACTION = 'Allow and Log'
+
+
+def _write_policies(client, app_id, items):
+    """PATCH each (name, payload) pair, recording the outcome per policy.
+
+    Never raises: one policy the API refuses must not abandon the rest, and
+    the caller needs to know exactly which ones landed. Same contract as
+    ``app/config_apply.py:apply_config``.
+    """
+    results = []
+    for name, payload in items:
+        try:
+            client.update_violation_response_policy(app_id, name, payload)
+            results.append({'name': name, 'success': True, 'error': None})
+        except WaasApiError as e:
+            results.append({'name': name, 'success': False, 'error': str(e)})
+    return results
+
+
+def apply_poc_mode(client, app_id, to_change):
+    """Drop each policy to ``Allow and Log``, touching no other field.
+
+    Only ``action`` is sent, so ``deny_response``, ``response_page`` and the
+    follow-up settings survive the POC untouched and come back with the
+    policy when PoC mode is switched off.
+    """
+    return _write_policies(
+        client, app_id,
+        [(p['name'], {'action': POC_ACTION}) for p in to_change],
+    )
+
+
+def restore_policies(client, app_id, recorded):
+    """Replay recorded policy objects, minus the name that addresses them.
+
+    A blind restore: whatever a policy looks like now, it goes back to what
+    was recorded when PoC mode was turned on. Entries with no name are
+    skipped — they could not have been written on the way in either.
+    """
+    return _write_policies(
+        client, app_id,
+        [
+            (p['name'], {k: v for k, v in p.items() if k != 'name'})
+            for p in recorded
+            if isinstance(p.get('name'), str) and p['name']
+        ],
+    )
+
+
+def all_succeeded(results):
+    """True if every attempted write succeeded, and at least one ran."""
+    return bool(results) and all(r['success'] for r in results)
+
+
+def error_summary(results):
+    """Human-readable summary of failed writes, or None if all succeeded."""
+    failures = [r for r in results if not r['success']]
+    if not failures:
+        return None
+    return '; '.join(f"{r['name']}: {r['error']}" for r in failures)
 
 
 def normalize_policies(payload):
