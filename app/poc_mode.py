@@ -34,6 +34,24 @@ BLOCKING_ACTIONS = frozenset({'Protect and Log', 'Protect with no Log'})
 POC_ACTION = 'Allow and Log'
 
 
+def active_snapshot(account_id, app_id):
+    """The snapshot that makes PoC mode "on" for this app, or None.
+
+    PoC mode has no state of its own: it is on exactly when an unreverted
+    ``poc_mode_enable`` snapshot exists. One source of truth, and the
+    config-history revert button turns it off just as the security page does.
+    """
+    from app.models import ConfigSnapshot
+
+    return (
+        ConfigSnapshot.query
+        .filter_by(account_id=account_id, app_id=app_id,
+                   resource_type='poc_mode_enable', reverted_at=None)
+        .order_by(ConfigSnapshot.created_at.desc())
+        .first()
+    )
+
+
 def _write_policies(client, app_id, items):
     """PATCH each (name, payload) pair, recording the outcome per policy.
 
