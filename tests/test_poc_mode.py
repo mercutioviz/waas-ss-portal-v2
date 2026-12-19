@@ -9,6 +9,8 @@ These cover app/poc_mode.py, which is pure: no Flask, no app context.
 
 from app.poc_mode import (
     all_succeeded,
+    failures,
+    refusals,
     apply_poc_mode,
     classify_policies,
     error_summary,
@@ -24,13 +26,24 @@ from app.waas_client import WaasApiError, WaasClient
 class StubClient:
     """Records PATCHes instead of hitting the real WaaS API."""
 
-    def __init__(self, fail_on=None):
+    def __init__(self, fail_on=None, refuse_on=None):
         self.fail_on = fail_on
+        self.refuse_on = refuse_on
         self.calls = []
 
     def update_violation_response_policy(self, app_id, policy_name, data):
+        if policy_name == self.refuse_on:
+            # What WaaS actually returns for a policy whose action it will not
+            # let you change, e.g. Malformed Content Length(123).
+            raise WaasApiError(
+                'WaaS API error: HTTP 400', status_code=400,
+                response_data={'action': ['Follow up action is not editable']},
+            )
         if policy_name == self.fail_on:
-            raise WaasApiError(f'boom on {policy_name}')
+            raise WaasApiError(
+                'WaaS API error: HTTP 400', status_code=400,
+                response_data={'score': ['Must be a multiple of 20']},
+            )
         self.calls.append((app_id, policy_name, data))
 
 
@@ -125,7 +138,7 @@ class TestApplyPocMode:
             [{'name': 'XSS(102)', 'action': 'Protect and Log', 'score': 100}],
         )
         assert stub.calls == [('app-1', 'XSS(102)', {'action': 'Allow and Log'})]
-        assert results == [{'name': 'XSS(102)', 'success': True, 'error': None}]
+        assert results == [{'name': 'XSS(102)', 'success': True, 'refused': False, 'error': None}]
 
     def test_continues_past_a_failure(self):
         stub = StubClient(fail_on='XSS(102)')
@@ -161,8 +174,8 @@ class TestRestorePolicies:
 
 class TestResultHelpers:
     def test_all_succeeded_and_error_summary(self):
-        ok = [{'name': 'a', 'success': True, 'error': None}]
-        bad = ok + [{'name': 'XSS(102)', 'success': False, 'error': 'boom'}]
+        ok = [{'name': 'a', 'success': True, 'refused': False, 'error': None}]
+        bad = ok + [{'name': 'XSS(102)', 'success': False, 'refused': False, 'error': 'boom'}]
         assert all_succeeded(ok) is True
         assert all_succeeded(bad) is False
         assert error_summary(ok) is None
@@ -195,3 +208,65 @@ class TestPolicyNameEncoding:
         )
         client.update_violation_response_policy('app-1', 'a/b', {})
         assert 'a%2Fb' in seen['endpoint']
+
+
+class TestRefusedPolicies:
+    """WaaS refuses to make some policies non-blocking — protocol violations
+    like Malformed Content Length(123). That is an expected outcome, not a
+    failure: the POC is fine, and the policy never changed so there is nothing
+    to restore either."""
+
+    def test_a_refusal_is_not_a_failure(self):
+        stub = StubClient(refuse_on='Malformed Content Length(123)')
+        results = apply_poc_mode(stub, 'app-1', [
+            {'name': 'Malformed Content Length(123)', 'action': 'Protect and Log'},
+            {'name': 'XSS(102)', 'action': 'Protect and Log'},
+        ])
+        assert [r['refused'] for r in results] == [True, False]
+        assert [r['success'] for r in results] == [False, True]
+        assert failures(results) == []
+        assert [r['name'] for r in refusals(results)] == ['Malformed Content Length(123)']
+        assert error_summary(results) is None
+
+    def test_a_genuine_error_is_still_a_failure(self):
+        stub = StubClient(fail_on='XSS(102)')
+        results = apply_poc_mode(stub, 'app-1', [{'name': 'XSS(102)', 'action': 'Protect and Log'}])
+        assert results[0]['refused'] is False
+        assert len(failures(results)) == 1
+
+    def test_error_detail_comes_from_the_api_response_body(self):
+        stub = StubClient(fail_on='XSS(102)')
+        results = apply_poc_mode(stub, 'app-1', [{'name': 'XSS(102)', 'action': 'Protect and Log'}])
+        # The generic "HTTP 400" is useless; the API said why.
+        assert 'Must be a multiple of 20' in results[0]['error']
+        assert 'Must be a multiple of 20' in error_summary(results)
+
+    def test_restore_tolerates_a_refused_policy(self):
+        """The bug this exists for: a refused policy is recorded in the
+        snapshot, so restore PATCHes it too and gets the same refusal. If that
+        counted as a failure, PoC mode could never be turned off."""
+        stub = StubClient(refuse_on='Malformed Content Length(123)')
+        results = restore_policies(stub, 'app-1', [
+            {'name': 'Malformed Content Length(123)', 'action': 'Protect and Log'},
+            {'name': 'XSS(102)', 'action': 'Protect and Log'},
+        ])
+        assert failures(results) == []
+        assert len(refusals(results)) == 1
+
+
+class TestMapper:
+    def test_a_custom_mapper_is_used_and_order_is_preserved(self):
+        stub = StubClient()
+        seen = {}
+
+        def mapper(fn, items):
+            items = list(items)
+            seen['count'] = len(items)
+            return [fn(i) for i in reversed(items)][::-1]
+
+        results = apply_poc_mode(stub, 'app-1', [
+            {'name': 'A(1)', 'action': 'Protect and Log'},
+            {'name': 'B(2)', 'action': 'Protect and Log'},
+        ], mapper=mapper)
+        assert seen['count'] == 2
+        assert [r['name'] for r in results] == ['A(1)', 'B(2)']

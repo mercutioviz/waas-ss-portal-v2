@@ -7,7 +7,8 @@ from datetime import datetime
 from app import db
 from app.models import ConfigSnapshot, AuditLog
 from app.config_apply import apply_config, apply_succeeded, apply_error_summary
-from app.poc_mode import all_succeeded, error_summary, restore_policies
+from app.greenlet_pool import pooled_map
+from app.poc_mode import error_summary, failures, restore_policies
 from app.waas_client import WaasApiError
 
 IMPORT_REPLAY_TYPES = {'template_apply', 'raw_config_apply', 'template_bulk_apply', 'raw_config_bulk_apply'}
@@ -81,8 +82,11 @@ def revert_snapshot(snapshot, client, user_id):
         recorded = payload_before.get('policies') or []
         if not recorded:
             raise ValueError('This PoC mode snapshot has no recorded policies — cannot revert.')
-        results = restore_policies(client, app_id, recorded)
-        if not all_succeeded(results):
+        # A policy WaaS refuses to make permissive never changed on the way
+        # in, so there is nothing to restore and its refusal here must not
+        # block the revert — otherwise PoC mode could never be turned off.
+        results = restore_policies(client, app_id, recorded, mapper=pooled_map)
+        if failures(results):
             raise WaasApiError(f'Revert failed: {error_summary(results)}')
 
     else:
