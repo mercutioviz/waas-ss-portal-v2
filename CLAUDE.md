@@ -162,6 +162,63 @@ and `traffic_compare` owns the more specific `/traffic/compare`.
 - `app/forms.py` — WTForms
 - `app/encryption.py` — Fernet encrypt/decrypt for API keys at rest
 - `app/probe_identity.py` — the User-Agent every origin-facing probe sends
+- `app/poc_mode.py` — PoC mode: geo-only enforcement via the violation-response table
+- `app/greenlet_pool.py` — bounded concurrent map that carries the app context into greenlets
+
+### PoC mode (`app/poc_mode.py`)
+
+A proof-of-concept often needs WaaS to enforce **geo blocking only**, with
+every other protection watching and logging. WaaS cannot express that:
+`protection_mode` is `Active` or `Passive` for the whole application. PoC mode
+edits the per-policy action table instead
+(`/applications/{app}/violation_responses/policies/`), where each policy
+carries its own `action` ∈ `Protect and Log | Protect with no Log | Allow and
+Log | None`.
+
+On: every blocking policy drops to `Allow and Log` except
+`GeoIP Policy Matched(342)`. Off: replays the state recorded at turn-on.
+Routes live on the `applications` blueprint (`/poc-mode/enable`,
+`/poc-mode/disable`, `/poc-mode/status`); the card is on the application's
+security page.
+
+**It touches the violation-response table and nothing else** — not
+`ip_reputation` (including `blocked_countries`), not `protection_mode`.
+Whether geo blocking is configured at all is the SA's job, deliberately.
+
+Five things that are easy to get wrong:
+
+- **`apply_policy_at` is a dead end.** `IpReputationResponseSchema` exposes it,
+  and Barracuda's *appliance* docs say Passive mode does not suppress
+  network-layer rules — implying a Passive app with geo pinned to the network
+  layer would keep enforcing, achieving the same result in a two-field write.
+  **That behaviour does not carry to WaaS; the field has no effect there.**
+  Verified against the live API 2026-12-18. Don't spend an afternoon
+  rediscovering it.
+- **Some policies refuse any `action` write.** `Malformed Content Length(123)`
+  and its `protocol-violations` siblings answer `400` with
+  `{"action": ["Follow up action is not editable"]}` — WaaS always enforces
+  them (the same reason malformed HTTP is denied even in Passive mode). These
+  are an expected outcome, not a failure. Critically, **restore must tolerate
+  them too**: a refused policy never changed, and counting its refusal as a
+  failure means PoC mode can never be turned off. Detection matches the
+  vendor's prose (`not editable`) because the status is a plain 400.
+- **Selection is on `action`, not `deny_response`.** A policy set to `Close
+  Connection` denies as surely as one that sends a response page.
+- **State is a `ConfigSnapshot`, and the predicate has two clauses.** PoC mode
+  is on iff a `poc_mode_enable` row exists with `reverted_at IS NULL` **and
+  `reverted_from_id IS NULL`**. `revert_snapshot` records an undo as a *new*
+  snapshot carrying the original `resource_type` with `reverted_at` still
+  NULL, so without the second clause turning PoC mode off re-asserts that it
+  is on. "Off" *is* `revert_snapshot`, so the security page and the
+  config-history revert button cannot drift apart.
+- **These tables are large** — 234 blocking policies on one real application,
+  which is 84 seconds of serial PATCHes. Writes fan out through
+  `app/greenlet_pool.py`. Greenlets do not inherit the Flask app context and
+  `WaasClient._ensure_auth` decrypts credentials through `current_app`, so
+  that helper pushes a context per greenlet (Flask has no
+  `copy_current_app_context`). Resolve auth before fanning out: a fresh app
+  context means a fresh session, so a v2 token refresh inside a greenlet would
+  write through the wrong one.
 
 ### Probe identity (`app/probe_identity.py`)
 
