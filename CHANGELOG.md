@@ -8,6 +8,72 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+## [v2.1.2] — 2026-12-19
+
+PoC mode: the geo-only enforcement a proof-of-concept needs, which WaaS has
+no native way to express.
+
+### Added — PoC mode (application security page)
+
+A customer evaluating WaaS commonly wants geo blocking *enforcing* while every
+other protection only watches and logs. `protection_mode` cannot say that — it
+is `Active` or `Passive` for the whole application. The per-policy
+violation-response action table can, because each policy carries its own
+`action`.
+
+- **One toggle per application.** On drops every blocking policy to `Allow and
+  Log` except `GeoIP Policy Matched(342)`; off replays the state recorded at
+  turn-on. Selection is on `action`, not `deny_response` — a policy set to
+  `Close Connection` denies as surely as one that sends a response page, and
+  selecting on the response would have left it enforcing.
+- **It touches the violation-response table and nothing else.** Not
+  `ip_reputation`, not `protection_mode`. Whether geo blocking is configured at
+  all stays the SA's decision.
+- **Rollback is the existing one.** State is a `ConfigSnapshot`, so turning PoC
+  mode off *is* `revert_snapshot()` — the security page's button and the
+  config-history revert button are the same code and cannot drift apart. The
+  snapshot is written before the first write, so a run that dies halfway is
+  still fully recoverable.
+
+### Validated against a real application
+
+234 blocking policies on one account's application. Two things only a live run
+could have shown:
+
+- **WaaS refuses to make some policies permissive.** `Malformed Content
+  Length(123)` and its `protocol-violations` siblings answer `400` with
+  `{"action": ["Follow up action is not editable"]}` — the same reason
+  malformed HTTP is denied even in Passive mode. These are reported as an
+  expected outcome rather than a failure, and **restore tolerates them too**:
+  counting a refusal as a failure meant PoC mode could never be turned off.
+- **84 seconds of serial PATCHes.** Writes now fan out through
+  `app/greenlet_pool.py`, a bounded pool that pushes a Flask app context per
+  greenlet — `WaasClient._ensure_auth` decrypts credentials through
+  `current_app`, and greenlets inherit nothing.
+
+API errors now carry the API's own explanation; `WaasClient` builds the
+exception message from the status line alone, so a failure used to surface as
+a bare "HTTP 400".
+
+### Known limitations
+
+- `IpReputationResponseSchema` exposes `apply_policy_at`, and Barracuda's
+  appliance documentation implies a network-layer geo rule keeps enforcing
+  under a Passive application. **That does not carry to WaaS — the field has no
+  effect there.** Recorded so it is not rediscovered.
+- Refusal detection matches the vendor's prose (`not editable`) because the
+  status is a plain 400. If the wording changes, refusals degrade to ordinary
+  failures — noisy, not dangerous.
+- `app/trial_report.py` still keys its headline off `protection_mode ==
+  'Passive'`, so it will describe a PoC-mode application as fully protected.
+- No drift detection: a policy added or reset to a blocking action while PoC
+  mode is on will block, and nothing notices.
+- One application at a time; no bulk surface.
+
+### Test suite
+
+1799 tests passing (`python -m pytest -q`, ~3 minutes).
+
 ## [v2.1.1] — 2026-12-11
 
 The Traffic Analysis Advisor, and a redirect that was quietly walking people
