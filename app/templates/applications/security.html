@@ -63,6 +63,74 @@
 </div>
 {% endif %}
 
+{% if poc %}
+<div class="card mb-4 {% if poc.snapshot %}border-danger{% endif %}">
+    <div class="card-header {% if poc.snapshot %}bg-danger-subtle{% endif %} d-flex justify-content-between align-items-center">
+        <h5 class="mb-0"><i class="bi bi-globe-americas"></i> {{ _('PoC Mode') }}
+            {% if poc.snapshot %}
+            <span class="badge bg-danger ms-2">{{ _('On') }}</span>
+            {% else %}
+            <span class="badge bg-secondary ms-2">{{ _('Off') }}</span>
+            {% endif %}
+        </h5>
+    </div>
+    <div class="card-body">
+        <p class="text-muted mb-3">
+            {{ _('Drops every blocking violation response policy to "Allow and Log" except the GeoIP policy, so a proof-of-concept can show geo blocking enforcing while nothing else does. Touches the violation response table only — not IP reputation, not protection mode.') }}
+        </p>
+
+        {% if poc.geoip_status == 'missing' %}
+        <div class="alert alert-warning py-2">
+            <i class="bi bi-exclamation-triangle"></i>
+            {{ _('No GeoIP policy was found on this application. With PoC mode on, nothing would enforce.') }}
+        </div>
+        {% elif poc.geoip_status == 'not_enforcing' %}
+        <div class="alert alert-warning py-2">
+            <i class="bi bi-exclamation-triangle"></i>
+            {{ _('The GeoIP policy is not set to block. With PoC mode on, nothing would enforce.') }}
+        </div>
+        {% endif %}
+
+        {% if poc.snapshot %}
+        <p class="mb-3">
+            {{ _('Turned on by') }}
+            <strong>{{ poc.snapshot.user.username if poc.snapshot.user else _('an unknown user') }}</strong>
+            {{ _('on') }} {{ poc.snapshot.created_at | datetime_format }} —
+            <a href="{{ url_for('config_history.view_snapshot', snapshot_id=poc.snapshot.id) }}">
+                {{ _('%(count)d policies recorded', count=poc.snapshot.payload_before_dict.get('policies', []) | length) }}
+            </a>.
+            {{ _('Turning it off restores exactly that state, overwriting anything changed since.') }}
+        </p>
+        {% if user_can_write and can_write_account %}
+        <form method="POST" action="{{ url_for('applications.poc_mode_disable', account_id=account.id, app_id=app_id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-danger">
+                <i class="bi bi-toggle-off"></i> {{ _('Turn PoC Mode Off') }}
+            </button>
+        </form>
+        {% endif %}
+
+        {% else %}
+        <p class="mb-3">
+            {% if poc.to_change %}
+            {{ _('%(count)d policies are currently blocking and would be set to "Allow and Log".', count=poc.to_change | length) }}
+            {% else %}
+            {{ _('No violation response policy is currently blocking — there is nothing to change.') }}
+            {% endif %}
+        </p>
+        {% if user_can_write and can_write_account and poc.to_change %}
+        <form method="POST" action="{{ url_for('applications.poc_mode_enable', account_id=account.id, app_id=app_id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-outline-danger">
+                <i class="bi bi-toggle-on"></i> {{ _('Turn PoC Mode On') }}
+            </button>
+        </form>
+        {% endif %}
+        {% endif %}
+    </div>
+</div>
+{% endif %}
+
 {% if security %}
 <div class="row g-4">
     {# Protection Mode #}

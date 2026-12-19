@@ -12,8 +12,14 @@ from app.waas_client import WaasApiError
 class StubClient:
     """Records calls instead of hitting the real WaaS API."""
 
-    def __init__(self):
+    def __init__(self, fail_on=None):
         self.calls = []
+        self.fail_on = fail_on
+
+    def update_violation_response_policy(self, app_id, policy_name, data):
+        if policy_name == self.fail_on:
+            raise WaasApiError(f'boom on {policy_name}')
+        self.calls.append(('update_violation_response_policy', app_id, policy_name, data))
 
     def import_application(self, app_id, payload, include_servers=False, include_endpoints=False):
         self.calls.append(('import_application', app_id, payload, include_servers, include_endpoints))
@@ -316,3 +322,49 @@ class TestRevertSnapshotLineage:
         assert second_revert.reverted_from_id == first_revert.id
         assert first_revert.is_reverted is True
         assert second_revert.payload_applied_dict == {'v': 2}
+
+
+class TestRevertPocMode:
+    """PoC mode is turned off by reverting its snapshot — same code path as the
+    config-history revert button, so the two cannot disagree."""
+
+    def test_restores_every_recorded_policy(self, app, db, user, account, client_stub):
+        snap = ConfigSnapshot.record(
+            user_id=user.id, account_id=account.id, app_id='app-1.example.com',
+            resource_type='poc_mode_enable',
+            payload_before={'policies': [
+                {'name': 'XSS(102)', 'action': 'Protect and Log', 'deny_response': 'Send Response'},
+                {'name': 'SQLi(101)', 'action': 'Protect with no Log'},
+            ]},
+            payload_applied={'policies': [
+                {'name': 'XSS(102)', 'action': 'Allow and Log'},
+                {'name': 'SQLi(101)', 'action': 'Allow and Log'},
+            ]},
+        )
+        revert_snapshot(snap, client_stub, user.id)
+
+        assert ('update_violation_response_policy', 'app-1.example.com', 'XSS(102)',
+                {'action': 'Protect and Log', 'deny_response': 'Send Response'}) in client_stub.calls
+        assert ('update_violation_response_policy', 'app-1.example.com', 'SQLi(101)',
+                {'action': 'Protect with no Log'}) in client_stub.calls
+        assert snap.is_reverted is True
+
+    def test_raises_and_stays_unreverted_when_a_policy_fails(self, app, db, user, account):
+        stub = StubClient(fail_on='XSS(102)')
+        snap = ConfigSnapshot.record(
+            user_id=user.id, account_id=account.id, app_id='app-1.example.com',
+            resource_type='poc_mode_enable',
+            payload_before={'policies': [{'name': 'XSS(102)', 'action': 'Protect and Log'}]},
+        )
+        with pytest.raises(WaasApiError):
+            revert_snapshot(snap, stub, user.id)
+        assert snap.is_reverted is False
+
+    def test_a_snapshot_with_no_recorded_policies_is_rejected(self, app, db, user, account, client_stub):
+        snap = ConfigSnapshot.record(
+            user_id=user.id, account_id=account.id, app_id='app-1.example.com',
+            resource_type='poc_mode_enable', payload_before={'policies': []},
+        )
+        with pytest.raises(ValueError, match='no recorded policies'):
+            revert_snapshot(snap, client_stub, user.id)
+        assert client_stub.calls == []

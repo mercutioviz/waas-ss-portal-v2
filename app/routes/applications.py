@@ -444,6 +444,23 @@ def security_config(account_id, app_id):
     except WaasApiError as e:
         logger.warning('Skipping recommendations for %s: %s', app_id, e)
 
+    # PoC mode card — degrades to "unavailable" rather than taking the page
+    # down, same as the recommendations panel above.
+    from app import poc_mode as pm
+
+    poc = None
+    try:
+        policies = pm.normalize_policies(client.get_violation_response_policies(app_id))
+        classified = pm.classify_policies(policies)
+        poc = {
+            'snapshot': pm.active_snapshot(account.id, app_id),
+            'to_change': classified['to_change'],
+            'geoip': classified['geoip'],
+            'geoip_status': pm.geoip_status(policies),
+        }
+    except WaasApiError as e:
+        logger.warning('Skipping PoC mode card for %s: %s', app_id, e)
+
     return render_template(
         'applications/security.html',
         account=account,
@@ -452,6 +469,8 @@ def security_config(account_id, app_id):
         app_id=app_id,
         security_curl=security_curl,
         recommendations=recommendations,
+        poc=poc,
+        can_write_account=can_write(perm),
     )
 
 
@@ -540,6 +559,136 @@ def update_security_config(account_id, app_id):
         flash(_('Failed to update security config: %(error)s', error=str(e)), 'danger')
 
     return redirect(url_for('applications.security_config', account_id=account_id, app_id=app_id))
+
+
+@bp.route('/<int:account_id>/<app_id>/poc-mode/enable', methods=['POST'])
+@login_required
+def poc_mode_enable(account_id, app_id):
+    """Turn PoC mode on: every blocking policy but GeoIP drops to Allow and Log.
+
+    Touches the violation-response table and nothing else — not ip_reputation,
+    not protection_mode. See docs/superpowers/specs/2026-12-18-poc-mode-design.md.
+    """
+    from app import poc_mode as pm
+
+    client, account, perm = get_client_for_account(account_id, min_permission='write')
+    if not client or not can_write(perm):
+        flash(_('Account not found or insufficient permissions.'), 'danger')
+        return redirect(url_for('applications.list_applications'))
+
+    back = redirect(url_for('applications.security_config', account_id=account_id, app_id=app_id))
+
+    if current_user.role == 'viewer':
+        flash(_('You do not have permission to modify configurations.'), 'danger')
+        return back
+
+    if pm.active_snapshot(account.id, app_id) is not None:
+        flash(_('PoC mode is already on for this application. Turn it off first.'), 'warning')
+        return back
+
+    try:
+        policies = pm.normalize_policies(client.get_violation_response_policies(app_id))
+    except WaasApiError as e:
+        flash(_('Failed to read violation response policies: %(error)s', error=str(e)), 'danger')
+        return back
+
+    classified = pm.classify_policies(policies)
+    to_change = classified['to_change']
+
+    if not to_change:
+        flash(_('No violation response policy is currently blocking — nothing to change.'), 'info')
+        return back
+
+    # Recorded before the first write, so a run that dies halfway still leaves
+    # a complete reference for turning PoC mode back off.
+    ConfigSnapshot.record(
+        user_id=current_user.id,
+        account_id=account.id,
+        app_id=app_id,
+        app_name=app_id,
+        resource_type='poc_mode_enable',
+        resource_label=_('PoC mode (geo-only enforcement)'),
+        payload_before={'policies': to_change},
+        payload_applied={'policies': [
+            {'name': p['name'], 'action': pm.POC_ACTION} for p in to_change
+        ]},
+    )
+
+    results = pm.apply_poc_mode(client, app_id, to_change)
+
+    status = pm.geoip_status(policies)
+    if status == 'missing':
+        flash(_('No GeoIP policy was found on this application, so nothing is '
+                'enforcing while PoC mode is on.'), 'warning')
+    elif status == 'not_enforcing':
+        flash(_('The GeoIP policy is not set to block, so nothing is enforcing '
+                'while PoC mode is on.'), 'warning')
+
+    if pm.all_succeeded(results):
+        flash(_('PoC mode on — %(count)d policies set to Allow and Log.',
+                count=len(results)), 'success')
+    else:
+        flash(_('PoC mode partially applied: %(error)s. Turn PoC mode off to roll '
+                'the whole set back.', error=pm.error_summary(results)), 'danger')
+
+    AuditLog.log(
+        user_id=current_user.id,
+        action='poc_mode_enable',
+        resource_type='application',
+        resource_id=None,
+        details=(f'PoC mode on for app {app_id} on account {account.account_name}: '
+                 f'{sum(1 for r in results if r["success"])}/{len(results)} policies '
+                 f'set to Allow and Log'),
+        ip_address=request.remote_addr,
+    )
+
+    return back
+
+
+@bp.route('/<int:account_id>/<app_id>/poc-mode/disable', methods=['POST'])
+@login_required
+def poc_mode_disable(account_id, app_id):
+    """Turn PoC mode off by reverting its snapshot — a blind restore."""
+    from app import poc_mode as pm
+    from app.config_history import revert_snapshot
+
+    client, account, perm = get_client_for_account(account_id, min_permission='write')
+    if not client or not can_write(perm):
+        flash(_('Account not found or insufficient permissions.'), 'danger')
+        return redirect(url_for('applications.list_applications'))
+
+    back = redirect(url_for('applications.security_config', account_id=account_id, app_id=app_id))
+
+    if current_user.role == 'viewer':
+        flash(_('You do not have permission to modify configurations.'), 'danger')
+        return back
+
+    snapshot = pm.active_snapshot(account.id, app_id)
+    if snapshot is None:
+        flash(_('PoC mode is not on for this application.'), 'warning')
+        return back
+
+    try:
+        revert_snapshot(snapshot, client, current_user.id)
+    except ValueError as e:
+        flash(str(e), 'warning')
+        return back
+    except WaasApiError as e:
+        flash(_('Failed to turn PoC mode off: %(error)s', error=str(e)), 'danger')
+        return back
+
+    AuditLog.log(
+        user_id=current_user.id,
+        action='poc_mode_disable',
+        resource_type='application',
+        resource_id=snapshot.id,
+        details=(f'PoC mode off for app {app_id} on account {account.account_name}: '
+                 f'restored from snapshot #{snapshot.id}'),
+        ip_address=request.remote_addr,
+    )
+
+    flash(_('PoC mode off — violation response policies restored.'), 'success')
+    return back
 
 
 @bp.route('/api/<int:account_id>/<app_id>/config')

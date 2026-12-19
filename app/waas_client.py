@@ -14,6 +14,7 @@ import time
 import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
+from urllib.parse import quote
 from flask import current_app
 import json
 
@@ -1039,6 +1040,30 @@ class WaasClient:
 
     def delete_url_translation(self, app_id, rule_name):
         return self._make_request('DELETE', f'/applications/{app_id}/url_translation/rules/{rule_name}/')
+
+    # === Violation Responses (the WAF action-policy table) ===
+    def get_violation_response_policies(self, app_id):
+        """List the violation-response action policies (v4 API).
+
+        Endpoint: GET /applications/{appName}/violation_responses/policies/
+        """
+        return self._make_request('GET', f'/applications/{app_id}/violation_responses/policies/')
+
+    def update_violation_response_policy(self, app_id, policy_name, data):
+        """Patch one violation-response action policy (v4 API).
+
+        Endpoint: PATCH /applications/{appName}/violation_responses/policies/{policyName}/
+
+        Policy names carry spaces and parentheses — "GeoIP Policy Matched(342)" —
+        so the segment is quoted with ``safe=''``: nothing is left unencoded,
+        and a ``/`` in a name cannot escape into the path.
+        """
+        segment = quote(policy_name, safe='')
+        return self._make_request(
+            'PATCH',
+            f'/applications/{app_id}/violation_responses/policies/{segment}/',
+            data=data,
+        )
 
     # === Response Pages ===
     def get_response_pages(self, app_id):

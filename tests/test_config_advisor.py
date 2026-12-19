@@ -298,6 +298,10 @@ class StubWaasClient:
         results = self.waf_logs if log_type == 'WF' else self.access_logs
         return {'results': results, 'count': len(results)}
 
+    def get_violation_response_policies(self, app_id):
+        # The security page also renders the PoC mode card.
+        return []
+
 
 def _waf_entry(rule_id, attack, action='LOG', ip='1.1.1.1', url='/', risk_score=90):
     return {
