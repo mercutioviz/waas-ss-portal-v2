@@ -96,6 +96,7 @@ def upload_certificate(account_id):
             applications = result
         elif isinstance(result, dict):
             applications = result.get('results', result.get('data', result.get('applications', [])))
+        applications.sort(key=lambda a: (a.get('name') or '').lower())
     except WaasApiError:
         pass
 

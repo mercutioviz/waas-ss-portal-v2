@@ -38,7 +38,7 @@
                     {# Application selector — v4 certs are per-app (not WTForms) #}
                     <div class="mb-3">
                         <label for="app_name" class="form-label">{{ _('Application') }} <span class="badge bg-primary">v4 API</span></label>
-                        <select name="app_name" id="app_name" class="form-select" required>
+                        <select name="app_name" id="app_name" class="form-select" required data-filter-select>
                             <option value="">{{ _('Select application...') }}</option>
                             {% for app in applications %}
                             <option value="{{ app.get('name', '') }}" {{ 'selected' if app_name == app.get('name') }}>{{ app.get('name', 'Unnamed') }}</option>

@@ -265,6 +265,10 @@ def new_pull():
             if isinstance(result, dict):
                 result = result.get('results') or result.get('data') or []
             applications = result if isinstance(result, list) else []
+            # Sorted here rather than in the template: the API returns no
+            # useful order, and a missing name must sort as '' rather than
+            # blow up a half-rendered page.
+            applications.sort(key=lambda a: (a.get('name') or '').lower())
         except WaasApiError as e:
             error = str(e)
 

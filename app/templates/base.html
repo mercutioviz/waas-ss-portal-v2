@@ -410,11 +410,14 @@
 
     <script>
     window.i18n = {
-        showing_x_of_y: {{ _('Showing %(visible)s of %(total)s', visible='%(visible)s', total='%(total)s')|tojson }}
+        showing_x_of_y: {{ _('Showing %(visible)s of %(total)s', visible='%(visible)s', total='%(total)s')|tojson }},
+        filter_select_search: {{ _('Type to filter...')|tojson }},
+        filter_select_empty: {{ _('No matches.')|tojson }}
     };
     </script>
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.3/dist/js/bootstrap.bundle.min.js"></script>
     <script src="{{ url_for('static', filename='js/app.js') }}"></script>
+    <script src="{{ url_for('static', filename='js/filter-select.js') }}"></script>
     {% if current_user.is_authenticated %}
     <script src="{{ url_for('static', filename='js/command-palette.js') }}"></script>
     {% endif %}

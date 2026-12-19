@@ -59,7 +59,7 @@
 
                     <div class="mb-3">
                         <label class="form-label" for="appSelect">{{ _('Application') }}</label>
-                        <select name="app_id" id="appSelect" class="form-select" required>
+                        <select name="app_id" id="appSelect" class="form-select" required data-filter-select>
                             <option value="">{{ _('Select an application...') }}</option>
                             {% for app in applications %}
                             <option value="{{ app.name }}">{{ app.name }}</option>

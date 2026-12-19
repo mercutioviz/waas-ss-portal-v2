@@ -8,6 +8,66 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Fixed — Every scheduled job was running twice
+
+Found while reviewing portal health on 2026-12-17: in production the arbiter
+and the worker were each firing every APScheduler job. Six hours of journal
+showed perfectly symmetric per-PID counts — `run_due_comparisons` 70/70,
+`run_reports` 23/23, `capture_security_metrics` 6/6, each nightly cleanup 1/1.
+The visible cost was doubled WaaS API calls, arriving as pairs of identical
+requests about a second apart.
+
+- **Cause:** `preload_app = True` makes `create_app()` — and the
+  `scheduler.start()` at the end of it — run in the gunicorn *arbiter*, before
+  fork. The gevent worker class monkey-patches threading before preload, so
+  APScheduler's background thread is really a greenlet; greenlets live in
+  process memory, so `fork()` handed the worker a live, running scheduler.
+  Both processes have exactly one OS thread, which is what confirmed the
+  mechanism.
+- **Fix:** the arbiter now only *registers* the jobs. `gunicorn.conf.py` sets
+  `WAAS_SCHEDULER_DEFERRED=1` at config-load time (which gunicorn does well
+  before it preloads) and starts the scheduler in the worker from its
+  `post_worker_init` hook.
+- **`post_worker_init`, not `post_fork`:** gunicorn calls `post_fork` *before*
+  `GeventWorker.init_process()` runs `hub.reinit()`, so a greenlet spawned
+  there would bind to the stale pre-fork hub. `post_worker_init` runs at the
+  end of `init_process()`, after the hub exists.
+- Only an explicit `"1"` defers, so a stray value cannot leave a deployment
+  with no scheduler at all — the quieter and worse failure.
+- Nothing customer-visible had doubled: there are no active scheduled reports
+  and `report_runs` is empty, so no report was ever sent twice, and metric
+  snapshots did not duplicate. Anyone activating a scheduled report would have
+  hit it, though.
+- The fix assumes `workers = 1`; a test pins that, since the hook runs per
+  worker and raising the count would bring the double-run back N-fold.
+
+### Added — Filterable application pickers
+
+Every place the portal asks you to choose an application is now sorted by
+name and filters as you type. The prompt was the new-traffic-analysis form on
+an account with close to 400 applications: the options arrived in WaaS API
+order, so there was no position to scroll to, and the browser's own type-ahead
+only matches from the first character and resets after a pause.
+
+- **Sorted server-side**, at the three view routes and at
+  `/applications/api/list` — which is what feeds the three pickers that are
+  rebuilt by JavaScript after an account is chosen. An application with no
+  name sorts as `''` rather than raising mid-render.
+- **Type to filter** on the five application pickers: traffic analysis,
+  traffic comparison, certificate upload, template apply, raw-config apply.
+  Case-insensitive substring match on the name, with a "Showing 3 of 387"
+  count, arrow keys, Enter and Escape.
+- **Progressive enhancement, no new dependency.** The native `<select>` stays
+  in the DOM and remains the source of truth, so the preflight estimate, the
+  compare planner and the template preview keep working untouched — and with
+  JavaScript off the picker is still an ordinary dropdown.
+- The select is hidden by CSS and never `display:none`: Chrome refuses to
+  submit a form whose invalid `required` control cannot be focused, and shows
+  no message when it refuses, which looks like a dead button.
+- Option labels are set with `textContent`, never `innerHTML` — application
+  names are customer-controlled text.
+
+
 ## [v2.1.2] — 2026-12-19
 
 PoC mode: the geo-only enforcement a proof-of-concept needs, which WaaS has
