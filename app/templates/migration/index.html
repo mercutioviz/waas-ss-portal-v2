@@ -1,0 +1,127 @@
+{% extends "base.html" %}
+{% from "macros/page.html" import breadcrumbs %}
+{% block title %}{{ _('Migration Assessment') }} — WaaS Portal{% endblock %}
+
+{% block breadcrumbs %}
+{{ breadcrumbs([
+    (_('Dashboard'), url_for('main.dashboard')),
+    (_('Migration Assessment'), None)
+]) }}
+{% endblock %}
+
+{% block content %}
+<div class="mt-4 mb-3">
+    <h2><i class="bi bi-box-arrow-in-right"></i> {{ _('Migration Assessment') }}</h2>
+    <p class="text-muted mb-0">
+        {{ _('Upload a Barracuda WAF appliance configuration export and get a read on
+             what moving it to WaaS will take — how many applications, which caveats,
+             and what the certificates look like.') }}
+    </p>
+</div>
+
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-upload"></i> {{ _('Analyze an export') }}</div>
+    <div class="card-body">
+        <form method="POST" action="{{ url_for('migration.upload') }}"
+              enctype="multipart/form-data" class="row g-3 align-items-end">
+            {{ form.hidden_tag() }}
+            <div class="col-md-6">
+                {{ form.config_file.label(class="form-label") }}
+                {{ form.config_file() }}
+            </div>
+            <div class="col-md-4">
+                {{ form.label.label(class="form-label") }}
+                {{ form.label() }}
+            </div>
+            <div class="col-md-auto">
+                {{ form.submit() }}
+            </div>
+        </form>
+
+        <div class="alert alert-light border mt-3 mb-0 small">
+            <p class="mb-1">
+                <i class="bi bi-file-earmark-code"></i>
+                {{ _('On the appliance: ADVANCED → Backups → Export WAF Configuration File,
+                     choosing Complete Configuration. The .bak system backup will not work —
+                     it is checksummed and optionally encrypted, so it cannot be read.') }}
+            </p>
+            <p class="mb-1">
+                <i class="bi bi-shield-lock"></i>
+                {{ _('The file itself is never saved. It is parsed in memory, and passwords,
+                     private keys and anything the appliance marked encrypted are stripped
+                     before any of it is stored.') }}
+            </p>
+            <p class="mb-1">
+                <i class="bi bi-info-circle"></i>
+                {{ _('Nothing here touches a WaaS account — no credentials needed, and
+                     nothing is created or changed.') }}
+            </p>
+            <p class="mb-0">
+                <i class="bi bi-hdd"></i>
+                {{ _('Exports up to %(limit)s MB are accepted. A large one takes a few
+                     seconds to parse, during which the portal is unresponsive — it runs
+                     a single worker.',
+                     limit=(config.MIGRATION_MAX_UPLOAD_BYTES // 1024 // 1024)) }}
+            </p>
+        </div>
+    </div>
+</div>
+
+<div class="card">
+    <div class="card-header"><i class="bi bi-clock-history"></i> {{ _('Recent assessments') }}</div>
+    {% if assessments %}
+    <div class="table-responsive">
+        <table class="table table-hover mb-0 align-middle">
+            <thead>
+                <tr>
+                    <th>{{ _('Export') }}</th>
+                    <th>{{ _('Appliance') }}</th>
+                    <th class="text-end">{{ _('Objects') }}</th>
+                    <th class="text-end">{{ _('Types') }}</th>
+                    <th>{{ _('Uploaded') }}</th>
+                    <th class="text-end">{{ _('Actions') }}</th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for a in assessments %}
+                {% set inv = a.inventory or {} %}
+                <tr>
+                    <td>
+                        <a href="{{ url_for('migration.report', assessment_id=a.id) }}">
+                            {{ a.display_label }}</a>
+                        {% if a.label and a.source_filename %}
+                        <div class="text-muted small">{{ a.source_filename }}</div>
+                        {% endif %}
+                    </td>
+                    <td>
+                        {% if a.appliance_version %}
+                            <span class="badge bg-secondary">{{ a.appliance_version }}</span>
+                        {% else %}
+                            <span class="text-muted">{{ _('not recorded') }}</span>
+                        {% endif %}
+                    </td>
+                    <td class="text-end">{{ inv.get('object_count', 0) }}</td>
+                    <td class="text-end">{{ inv.get('type_count', 0) }}</td>
+                    <td>{{ a.created_at | datetime_format }}</td>
+                    <td class="text-end">
+                        <form method="POST" class="d-inline"
+                              action="{{ url_for('migration.delete', assessment_id=a.id) }}"
+                              onsubmit="return confirm('{{ _('Delete this assessment?') }}');">
+                            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+                            <button type="submit" class="btn btn-sm btn-outline-danger">
+                                <i class="bi bi-trash"></i>
+                            </button>
+                        </form>
+                    </td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <div class="card-body">
+        <p class="text-muted mb-0">{{ _('No assessments yet. Upload an export above.') }}</p>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}

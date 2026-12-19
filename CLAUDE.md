@@ -152,9 +152,43 @@ Flask 3.1 / Python 3.13. Application factory in `app/__init__.py` → `create_ap
 | `traffic` | `/traffic` | Log pulls, cache/crawler/abuse analysis, robots.txt proposals |
 | `traffic_compare` | `/traffic/compare` | Before/after traffic comparison across a config change |
 | `consolidation` | `/consolidation` | Consolidation Advisor — finds apps on one account that could merge into one (`docs/CONSOLIDATION_ADVISOR.md`) |
+| `migration` | `/migration` | Migration Assessment — reads a WAF appliance config export and reports what moving it to WaaS takes (`docs/MIGRATION_ASSESSMENT.md`) |
 
 Note the registration order for the two traffic blueprints: `traffic` owns `/traffic`
 and `traffic_compare` owns the more specific `/traffic/compare`.
+
+`migration` is the only blueprint that is not account-scoped: a migration assessment
+is run before the customer has a WaaS account, so it builds no `WaasClient` and never
+calls the WaaS API.
+
+It also makes **no network calls at all on upload** — parsing, sizing, the capability
+table, certificates, licensing and origin reachability are arithmetic over the
+uploaded file. That property is load-bearing (it is what makes the tool safe to point
+at a customer's config before any engagement exists) and is pinned by
+`test_uploading_never_probes`, which stubs `socket` to raise and still expects a full
+report.
+
+The one exception is `POST /migration/<id>/probe` — an explicit button that runs DNS
+and a TLS handshake against the hostnames the appliance serves, to find out what is
+actually in front of them today. It makes no HTTP request, is rate-limited to 3/min,
+is bounded by `liveness.MAX_HOSTNAMES`, and writes an audit entry naming the hosts
+contacted. Its result lives in `liveness_data`, **not** `result_data`, because
+`rebuild` regenerates the latter from the inventory and a probe is not derivable from
+a file — merging them would mean every re-run either dropped the probe or silently
+re-contacted a customer's hosts.
+
+### Running `flask db`
+
+```bash
+SKIP_DB_INIT=1 FLASK_APP=run.py flask db upgrade
+```
+
+**Both variables are required.** `SKIP_DB_INIT=1` disables the eager `create_all()`
+in `create_app()`. `FLASK_APP=run.py` matters just as much and is easier to miss:
+with it unset, Flask's CLI auto-detects `wsgi.py`, whose module-level
+`db.create_all()` runs *outside* that guard. The tables then already exist when
+Alembic runs, and the migration dies on `table ... already exists` after SQLite's
+non-transactional DDL has already left a partial table behind.
 
 **Key modules:**
 - `app/waas_client.py` — `WaasClient` wrapping WaaS v2 + v4

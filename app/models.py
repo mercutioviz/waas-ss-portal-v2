@@ -1668,3 +1668,111 @@ class TrafficComparison(db.Model):
                 for pull in self.windows
             ],
         }
+
+
+class MigrationAssessment(db.Model):
+    """One Migration Assessment over one uploaded WAF appliance config export.
+
+    Unlike every other analysis record in this portal, this one has **no
+    `account_id`**. A migration assessment is the thing an SA runs *before* the
+    customer has a WaaS account — requiring one would block the main use case.
+    Ownership is therefore the user alone. (Phase 3 may add a nullable link to
+    a target account for tier arithmetic; it is left out here rather than
+    carried unused, because a nullable FK with no reader is still a row other
+    code has to remember to clean up.)
+
+    Nothing here is a scan: parsing a JSON file is milliseconds, so there is no
+    status machine, no SocketIO room and no background task. Upload, parse,
+    persist, render.
+
+    **The uploaded file itself is never stored.** `inventory_data` holds the
+    normalised, *scrubbed* result of parsing it — see `app/migration/scrub.py`
+    for what is removed before it ever reaches here. The provenance columns
+    record which file this was without keeping its bytes.
+
+    `inventory_data` and `result_data` are separate for the reason
+    `ConsolidationScan` splits facts from result: the report is a pure function
+    of the inventory, so improving the capability table can be replayed against
+    captured real exports instead of asking a customer for the file again.
+    """
+    __tablename__ = 'migration_assessments'
+
+    id = db.Column(db.Integer, primary_key=True)
+    user_id = db.Column(db.Integer, db.ForeignKey('users.id', ondelete='CASCADE'),
+                        nullable=False, index=True)
+    created_at = db.Column(db.DateTime, default=datetime.utcnow, nullable=False, index=True)
+
+    # --- provenance: which file this was, without its contents ---
+    source_filename = db.Column(db.String(255), nullable=True)
+    source_bytes = db.Column(db.Integer, nullable=False, default=0)
+    #: Lets a user tell two uploads apart, and spot a re-upload of the same file.
+    source_sha256 = db.Column(db.String(64), nullable=True, index=True)
+    appliance_version = db.Column(db.String(64), nullable=True)
+    label = db.Column(db.String(120), nullable=True)
+
+    # --- results ---
+    inventory_data = db.Column(db.Text, nullable=True)  # JSON: scrubbed object inventory
+    result_data = db.Column(db.Text, nullable=True)     # JSON: rendered report (phase 2)
+    #: JSON: result of the opt-in live DNS/TLS check (phase 3). Kept out of
+    #: `result_data` on purpose — that column is regenerated from the
+    #: inventory by `rebuild`, and a probe result is *not* derivable from the
+    #: inventory. Merging them would mean every re-run either silently
+    #: discarded the probe or silently re-issued network calls to a
+    #: customer's hosts.
+    liveness_data = db.Column(db.Text, nullable=True)
+    liveness_at = db.Column(db.DateTime, nullable=True)
+
+    user = db.relationship('User', backref=db.backref('migration_assessments', lazy='dynamic'))
+
+    def __repr__(self):
+        return f'<MigrationAssessment {self.id}: {self.source_filename}>'
+
+    @property
+    def inventory(self):
+        """Deserialize inventory_data JSON blob (None if unset)."""
+        if not self.inventory_data:
+            return None
+        return json.loads(self.inventory_data)
+
+    @inventory.setter
+    def inventory(self, value):
+        self.inventory_data = json.dumps(value, default=str) if value is not None else None
+
+    @property
+    def result(self):
+        """Deserialize result_data JSON blob (None if unset)."""
+        if not self.result_data:
+            return None
+        return json.loads(self.result_data)
+
+    @result.setter
+    def result(self, value):
+        self.result_data = json.dumps(value, default=str) if value is not None else None
+
+    @property
+    def liveness(self):
+        """Deserialize liveness_data JSON blob (None if never probed)."""
+        if not self.liveness_data:
+            return None
+        return json.loads(self.liveness_data)
+
+    @liveness.setter
+    def liveness(self, value):
+        self.liveness_data = json.dumps(value, default=str) if value is not None else None
+
+    @property
+    def display_label(self):
+        """What to call this assessment in a list."""
+        return self.label or self.source_filename or f'Assessment {self.id}'
+
+    def to_dict(self):
+        return {
+            'id': self.id,
+            'user_id': self.user_id,
+            'created_at': self.created_at.isoformat() if self.created_at else None,
+            'source_filename': self.source_filename,
+            'source_bytes': self.source_bytes,
+            'source_sha256': self.source_sha256,
+            'appliance_version': self.appliance_version,
+            'label': self.label,
+        }

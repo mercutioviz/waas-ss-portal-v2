@@ -76,6 +76,20 @@ class Config:
     MAX_CONTENT_LENGTH = 16 * 1024 * 1024  # 16MB max
     UPLOAD_FOLDER = os.path.join(basedir, 'uploads')
 
+    # Appliance config exports are the one upload that legitimately runs to
+    # tens of megabytes, so `/migration/` raises the limit for itself rather
+    # than every endpoint inheriting a ceiling it has no use for. Applied
+    # per-request in `app/routes/migration.py`; see that hook for why it is
+    # not simply a larger MAX_CONTENT_LENGTH.
+    #
+    # The real cost is wall clock, not bytes: gunicorn runs a single gevent
+    # worker, so parsing blocks the whole portal. Measured on this host,
+    # 21MB parses in 1.2s and 62MB in 3.5s, so this ceiling is around 7s of
+    # stall in the worst case — acceptable for a deliberate, rate-limited
+    # action, but the reason not to make it far larger.
+    MIGRATION_MAX_UPLOAD_BYTES = int(
+        os.environ.get('MIGRATION_MAX_UPLOAD_BYTES', 128 * 1024 * 1024))
+
     # Email (Flask-Mail)
     MAIL_SERVER = os.environ.get('MAIL_SERVER', 'localhost')
     MAIL_PORT = int(os.environ.get('MAIL_PORT', 587))

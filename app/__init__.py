@@ -306,7 +306,7 @@ def create_app(config_name='default'):
         return {'csrf_token': generate_csrf}
 
     # Register blueprints
-    from app.routes import main, auth, admin, accounts, applications, certificates, logs, proxy, templates, reports, features, profiler, config_history, search, review, traffic, traffic_compare, traffic_advisor, trial, consolidation
+    from app.routes import main, auth, admin, accounts, applications, certificates, logs, proxy, templates, reports, features, profiler, config_history, search, review, traffic, traffic_compare, traffic_advisor, trial, consolidation, migration
     from app.routes import help as help_bp
     app.register_blueprint(main.bp)
     app.register_blueprint(auth.bp)
@@ -331,6 +331,7 @@ def create_app(config_name='default'):
     app.register_blueprint(traffic_advisor.bp)
     app.register_blueprint(trial.bp)
     app.register_blueprint(consolidation.bp)
+    app.register_blueprint(migration.bp)
 
     # Register SocketIO event handlers
     from app import socketio_events  # noqa: F401
@@ -347,6 +348,25 @@ def create_app(config_name='default'):
     @app.errorhandler(429)
     def handle_429(e):
         return render_template('errors/429.html'), 429
+
+    @app.errorhandler(413)
+    def handle_413(e):
+        """Werkzeug's bare 413 says nothing about which limit was hit.
+
+        Report the ceiling that actually applied to *this* request, which on
+        `/migration/` is the raised per-blueprint one rather than
+        MAX_CONTENT_LENGTH. Note that nginx enforces its own
+        `client_max_body_size` first and returns its own page, so a body big
+        enough to trip that never reaches this handler.
+        """
+        is_migration = request.blueprint == 'migration'
+        limit = (app.config['MIGRATION_MAX_UPLOAD_BYTES'] if is_migration
+                 else app.config.get('MAX_CONTENT_LENGTH'))
+        return render_template(
+            'errors/413.html',
+            is_migration=is_migration,
+            limit_mb=round(limit / 1024 / 1024) if limit else None,
+        ), 413
 
     @app.errorhandler(500)
     def handle_500(e):

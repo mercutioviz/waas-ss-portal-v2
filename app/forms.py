@@ -659,3 +659,29 @@ class TemplateFromAppForm(FlaskForm):
     include_servers = BooleanField(_l('Backend Servers'), default=False, render_kw={'class': 'form-check-input'})
     include_endpoints = BooleanField(_l('Endpoints Configuration'), default=False, render_kw={'class': 'form-check-input'})
     submit = SubmitField(_l('Create Template'), render_kw={'class': 'btn btn-primary'})
+
+
+class ApplianceConfigUploadForm(FlaskForm):
+    """Upload a Barracuda WAF appliance configuration export for assessment.
+
+    JSON only, and the message says why: the `.bak` system backup is
+    checksummed and optionally encrypted, so it cannot be read at all. Catching
+    that here saves the user an upload and a parse error.
+    """
+    config_file = FileField(
+        _l('Appliance configuration export (JSON)'),
+        validators=[
+            DataRequired(message=_l('Choose a configuration export to upload')),
+            FileAllowed(['json'],
+                        _l('Must be the JSON configuration export. The .bak system '
+                           'backup is checksummed and cannot be read.'))
+        ],
+        render_kw={'class': 'form-control', 'accept': '.json,application/json'}
+    )
+    label = StringField(
+        _l('Label'),
+        validators=[Optional(), Length(max=120)],
+        render_kw={'placeholder': _l('e.g. Acme Corp — production WAF'),
+                   'class': 'form-control'}
+    )
+    submit = SubmitField(_l('Analyze configuration'), render_kw={'class': 'btn btn-primary'})

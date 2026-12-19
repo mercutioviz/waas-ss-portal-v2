@@ -1,0 +1,191 @@
+{% extends "base.html" %}
+{% from "macros/page.html" import breadcrumbs %}
+{% block title %}{{ _('Migration summary') }}{% endblock %}
+
+{% block breadcrumbs %}
+{{ breadcrumbs([
+    (_('Dashboard'), url_for('main.dashboard')),
+    (_('Migration Assessment'), url_for('migration.index')),
+    (assessment.display_label, url_for('migration.report', assessment_id=assessment.id)),
+    (_('Customer summary'), None)
+]) }}
+{% endblock %}
+
+{% block content %}
+{#
+  The customer-facing projection. Everything here comes from
+  `app/migration/shareable.py`, which removes the appliance's own topology —
+  back-end addresses, service names, certificate names — rather than
+  recomputing the findings. Do not reach past `share` into `result` from this
+  template: that is how the internal detail would come back, one convenience
+  at a time, with nothing to catch it.
+#}
+<div class="mt-4 mb-3 d-flex justify-content-between align-items-start flex-wrap gap-2 d-print-none">
+    <div>
+        <h2 class="mb-1"><i class="bi bi-file-earmark-text"></i> {{ _('Migration summary') }}</h2>
+        <p class="text-muted mb-0 small">
+            {{ _('Customer-facing view. Appliance addresses, service names and
+            certificate names are omitted.') }}
+        </p>
+    </div>
+    <div>
+        {% if include_hostnames %}
+        <a class="btn btn-sm btn-outline-secondary"
+           href="{{ url_for('migration.shareable', assessment_id=assessment.id, hostnames=0) }}">
+            <i class="bi bi-eye-slash"></i> {{ _('Omit hostnames') }}</a>
+        {% else %}
+        <a class="btn btn-sm btn-outline-secondary"
+           href="{{ url_for('migration.shareable', assessment_id=assessment.id) }}">
+            <i class="bi bi-eye"></i> {{ _('Include hostnames') }}</a>
+        {% endif %}
+        <a class="btn btn-sm btn-outline-secondary"
+           href="{{ url_for('migration.report', assessment_id=assessment.id) }}">
+            <i class="bi bi-arrow-left"></i> {{ _('Full report') }}</a>
+        <button class="btn btn-sm btn-primary" onclick="window.print()">
+            <i class="bi bi-printer"></i> {{ _('Print') }}</button>
+    </div>
+</div>
+
+<h3 class="h5">{{ _('Moving this WAF to WaaS') }}</h3>
+{% if share.headline.lead %}
+<p class="lead">{{ share.headline.lead }}</p>
+{% endif %}
+
+<div class="row g-3 mb-4">
+    <div class="col-6 col-md-3">
+        <div class="card h-100"><div class="card-body text-center">
+            <div class="display-6 {% if share.headline.blockers %}text-danger{% endif %}">
+                {{ share.headline.blockers }}</div>
+            <div class="small text-muted">{{ _('blockers') }}</div>
+        </div></div>
+    </div>
+    <div class="col-6 col-md-3">
+        <div class="card h-100"><div class="card-body text-center">
+            <div class="display-6">{{ share.headline.decisions }}</div>
+            <div class="small text-muted">{{ _('decisions needed') }}</div>
+        </div></div>
+    </div>
+    <div class="col-6 col-md-3">
+        <div class="card h-100"><div class="card-body text-center">
+            <div class="display-6">
+                {% if share.sizing.floor == share.sizing.ceiling %}{{ share.sizing.floor }}
+                {% else %}{{ share.sizing.floor }}–{{ share.sizing.ceiling }}{% endif %}
+            </div>
+            <div class="small text-muted">{{ _('WaaS applications') }}</div>
+        </div></div>
+    </div>
+    <div class="col-6 col-md-3">
+        <div class="card h-100"><div class="card-body text-center">
+            <div class="display-6">{{ share.sizing.hostname_count }}</div>
+            <div class="small text-muted">{{ _('hostnames') }}</div>
+        </div></div>
+    </div>
+</div>
+
+{% if share.reachability.blocking %}
+<div class="card mb-4 border-danger">
+    <div class="card-header text-danger">
+        <i class="bi bi-exclamation-triangle"></i> {{ _('Before anything else: origin reachability') }}
+    </div>
+    <div class="card-body">
+        <p class="mb-0">
+            {{ _('%(n)d of the %(total)d back-end servers behind this appliance are on
+            addresses that are not reachable from the public internet, across
+            %(distinct)d distinct addresses. WaaS reaches origins over the
+            internet, so each needs a publicly reachable address with firewall
+            rules restricting it to WaaS, or a tunnel. This is a prerequisite
+            rather than a configuration gap, and it usually has the longest
+            lead time in the project because it involves the network team.',
+            n=share.reachability.unreachable_count,
+            total=share.reachability.origin_count,
+            distinct=share.reachability.distinct_unreachable_count) }}
+        </p>
+    </div>
+</div>
+{% endif %}
+
+{% for section in share.sections %}
+{% if section.findings %}
+<div class="card mb-4">
+    <div class="card-header"><strong>{{ section.title }}</strong></div>
+    <div class="card-body">
+        <p class="small text-muted">{{ section.blurb }}</p>
+        <table class="table table-sm mb-0">
+            <tbody>
+            {% for f in section.findings %}
+                <tr>
+                    <td><strong>{{ f.label }}</strong>
+                        {% if f.count %}<span class="text-muted small">({{ f.count }})</span>{% endif %}
+                        {% if f.note %}<div class="small text-muted">{{ f.note }}</div>{% endif %}
+                    </td>
+                    <td class="small text-end">{{ f.waas_equivalent or '—' }}</td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+</div>
+{% endif %}
+{% endfor %}
+
+<div class="card mb-4">
+    <div class="card-header"><strong>{{ _('Certificates') }}</strong></div>
+    <div class="card-body">
+        <p class="mb-0">
+            {{ _('%(total)d certificates on the appliance, %(used)d of them bound to a
+            service. %(nokey)d have no private key in the export.',
+            total=share.certificates.count, used=share.certificates.in_use_count,
+            nokey=share.certificates.without_private_key) }}
+            {% if share.certificates.expiring_soon %}
+            {{ _('%(n)d expire within 60 days.', n=share.certificates.expiring_soon) }}
+            {% endif %}
+            {% if share.certificates.expired %}
+            {{ _('%(n)d have already expired.', n=share.certificates.expired) }}
+            {% endif %}
+        </p>
+        {% if share.certificates.uncovered_hostnames %}
+        <p class="small mb-0 mt-2">
+            {{ _('Hostnames with no certificate in the export:') }}
+            {% for h in share.certificates.uncovered_hostnames %}<code>{{ h }}</code>{% if not loop.last %}, {% endif %}{% endfor %}
+        </p>
+        {% endif %}
+    </div>
+</div>
+
+{% if share.licensing.usable_tiers or share.licensing.notes %}
+<div class="card mb-4">
+    <div class="card-header"><strong>{{ _('License tier') }}</strong></div>
+    <div class="card-body">
+        {% for note in share.licensing.notes %}
+        <div class="small"><i class="bi bi-dot"></i> {{ note }}</div>
+        {% endfor %}
+    </div>
+</div>
+{% endif %}
+
+{% if share.include_hostnames and share.sizing.hostnames %}
+<div class="card mb-4">
+    <div class="card-header"><strong>{{ _('Hostnames found') }}</strong></div>
+    <div class="card-body">
+        {% for h in share.sizing.hostnames %}<code>{{ h }}</code>{% if not loop.last %}, {% endif %}{% endfor %}
+    </div>
+</div>
+{% endif %}
+
+{% if share.limitations %}
+<div class="card mb-4">
+    <div class="card-header"><strong>{{ _('What this assessment does not cover') }}</strong></div>
+    <div class="card-body">
+        {#
+          Kept in the customer-facing copy on purpose. Trimming the caveats
+          out of the version that gets forwarded, while keeping them
+          internally, is the one edit in this projection that would be
+          dishonest rather than merely tidy.
+        #}
+        {% for item in share.limitations %}
+        <div class="small"><i class="bi bi-dot"></i> {{ item }}</div>
+        {% endfor %}
+    </div>
+</div>
+{% endif %}
+{% endblock %}

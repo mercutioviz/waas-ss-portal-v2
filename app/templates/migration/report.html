@@ -1,0 +1,751 @@
+{% extends "base.html" %}
+{% from "macros/page.html" import breadcrumbs %}
+{% block title %}{{ assessment.display_label }} — {{ _('Migration Assessment') }}{% endblock %}
+
+{% block breadcrumbs %}
+{{ breadcrumbs([
+    (_('Dashboard'), url_for('main.dashboard')),
+    (_('Migration Assessment'), url_for('migration.index')),
+    (assessment.display_label, None)
+]) }}
+{% endblock %}
+
+{% block content %}
+<div class="mt-4 mb-3 d-flex justify-content-between align-items-start flex-wrap gap-2">
+    <div>
+        <h2 class="mb-1"><i class="bi bi-box-arrow-in-right"></i> {{ assessment.display_label }}</h2>
+        <p class="text-muted mb-0 small">
+            {% if assessment.source_filename %}{{ assessment.source_filename }} — {% endif %}
+            {{ assessment.source_bytes | filesizeformat }},
+            {{ _('uploaded') }} {{ assessment.created_at | datetime_format }}
+            {% if assessment.appliance_version %}
+            — {{ _('appliance') }} <span class="badge bg-secondary">{{ assessment.appliance_version }}</span>
+            {% endif %}
+        </p>
+        {% if assessment.source_sha256 %}
+        <p class="text-muted mb-0 small font-monospace">sha256 {{ assessment.source_sha256[:16] }}…</p>
+        {% endif %}
+    </div>
+    <div>
+        <form method="POST" class="d-inline"
+              action="{{ url_for('migration.rebuild', assessment_id=assessment.id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-sm btn-outline-secondary"
+                    title="{{ _('Re-run against the current capability table, without re-uploading') }}">
+                <i class="bi bi-arrow-clockwise"></i> {{ _('Re-run') }}</button>
+        </form>
+        <a href="{{ url_for('migration.shareable', assessment_id=assessment.id) }}"
+           class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-file-earmark-text"></i> {{ _('Customer summary') }}</a>
+        <a href="{{ url_for('migration.inventory_json', assessment_id=assessment.id) }}"
+           class="btn btn-sm btn-outline-secondary">
+            <i class="bi bi-filetype-json"></i> {{ _('Inventory as JSON') }}</a>
+    </div>
+</div>
+
+{% if result %}
+<div class="row g-3 mb-3">
+    {% set cards = [
+        (_('Blockers'), headline.blockers, 'bi-x-octagon', 'danger',
+         _('no WaaS equivalent')),
+        (_('Decisions needed'), headline.decisions, 'bi-signpost-split', 'warning',
+         _('WaaS does these differently')),
+        (_('Routine'), headline.routine, 'bi-check2-circle', 'success',
+         _('direct equivalents'))
+    ] %}
+    {% for label, value, icon, tone, sub in cards %}
+    <div class="col-md-4">
+        <div class="card h-100 border-{{ tone }}">
+            <div class="card-body text-center">
+                <div class="text-{{ tone }}"><i class="bi {{ icon }}"></i> {{ label }}</div>
+                <div class="display-6">{{ value }}</div>
+                <div class="text-muted small">{{ sub }}</div>
+            </div>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+
+<div class="alert alert-{{ 'danger' if headline.blockers else 'info' }}">
+    <i class="bi bi-{{ 'exclamation-octagon' if headline.blockers else 'info-circle' }}"></i>
+    <strong>{{ headline.lead }}</strong>
+    {{ _('Counts are of object types configured in this export, not of every
+         feature WaaS does or does not have.') }}
+</div>
+
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-calculator"></i> {{ _('How many WaaS applications') }}</div>
+    <div class="card-body">
+        <p class="fs-4 mb-1">
+            {% if result.sizing.floor == result.sizing.ceiling %}
+            {{ result.sizing.floor }} {{ _('applications') }}
+            {% else %}
+            {{ result.sizing.floor }}–{{ result.sizing.ceiling }} {{ _('applications') }}
+            {% endif %}
+        </p>
+        <p class="text-muted small">
+            {{ _('%(svc)s services, %(hosts)s hostnames. WaaS licenses per application,
+                 so this is a range rather than a figure: the floor takes every
+                 merge that looks possible, the ceiling takes none.',
+                 svc=result.sizing.service_count, hosts=result.sizing.hostname_count) }}
+        </p>
+
+        {% for note in result.sizing.notes %}
+        <div class="small"><i class="bi bi-dot"></i> {{ note }}</div>
+        {% endfor %}
+
+        {% if result.sizing.merges %}
+        <table class="table table-sm mt-3 mb-0">
+            <thead><tr>
+                <th>{{ _('Would merge') }}</th><th>{{ _('Why') }}</th>
+                <th class="text-end">{{ _('Saves') }}</th>
+            </tr></thead>
+            <tbody>
+            {% for m in result.sizing.merges %}
+                <tr>
+                    <td class="small">{% for n in m.names %}<code>{{ n }}</code>{% if not loop.last %}<br>{% endif %}{% endfor %}</td>
+                    <td class="small text-muted">{{ m.reason }}</td>
+                    <td class="text-end">{{ m.saved }}</td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        {% endif %}
+
+        {% if result.sizing.hostnames %}
+        <details class="mt-3">
+            <summary class="small text-muted" style="cursor:pointer;">
+                {{ _('Hostnames found (%(n)s)', n=result.sizing.hostname_count) }}</summary>
+            <p class="small mt-2 mb-0">
+                {% for h in result.sizing.hostnames %}
+                <code>{{ h }}</code>{% if not loop.last %}, {% endif %}
+                {% endfor %}
+            </p>
+        </details>
+        {% endif %}
+    </div>
+</div>
+
+<div class="card mb-4">
+    <div class="card-header">
+        <i class="bi bi-broadcast"></i> {{ _('Live check') }}
+        {% if liveness %}
+        <span class="text-muted small">
+            {{ _('ran') }} {{ assessment.liveness_at | datetime_format }}</span>
+        {% else %}
+        <span class="badge bg-secondary">{{ _('not run') }}</span>
+        {% endif %}
+    </div>
+    <div class="card-body">
+        {% if not liveness %}
+        <p class="small text-muted mb-2">
+            {{ _('Everything above is derived from the uploaded file and reached
+            nobody. This check is the exception: it sends DNS queries and TLS
+            handshakes to the hostnames this appliance serves, from this host,
+            to find out what is actually in front of them today. No HTTP
+            request is made. Run it only when you are entitled to.') }}
+        </p>
+        {% endif %}
+
+        <form method="POST" class="d-inline"
+              action="{{ url_for('migration.probe', assessment_id=assessment.id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-sm btn-outline-primary">
+                <i class="bi bi-broadcast"></i>
+                {{ _('Re-run live check') if liveness else _('Run live check') }}</button>
+        </form>
+
+        {% if liveness %}
+        {% for note in liveness.notes %}
+        <div class="small mt-2"><i class="bi bi-dot"></i> {{ note }}</div>
+        {% endfor %}
+
+        {% if liveness.checked %}
+        <div class="table-responsive mt-3">
+        <table class="table table-sm mb-0 align-middle">
+            <thead><tr>
+                <th>{{ _('Hostname') }}</th>
+                <th>{{ _('Resolves to') }}</th>
+                <th>{{ _('Status') }}</th>
+                <th>{{ _('Certificate served by') }}</th>
+            </tr></thead>
+            <tbody>
+            {% for e in liveness.checked %}
+                <tr>
+                    <td class="small"><code>{{ e.hostname }}</code></td>
+                    <td class="small">
+                        {% for a in e.addresses[:3] %}<code>{{ a }}</code>{% if not loop.last %}<br>{% endif %}
+                        {% else %}<span class="text-muted">—</span>{% endfor %}
+                    </td>
+                    <td class="small">
+                        {% if e.status == 'live' %}
+                        <span class="badge bg-success">{{ _('live') }}</span>
+                        {% elif e.status == 'no_dns' %}
+                        <span class="badge bg-warning text-dark">{{ _('no DNS') }}</span>
+                        {% elif e.status == 'private' %}
+                        <span class="badge bg-warning text-dark">{{ _('private only') }}</span>
+                        {% else %}
+                        <span class="badge bg-danger">{{ _('TLS failed') }}</span>
+                        {% endif %}
+                        {% if e.tls and e.tls.error %}
+                        <div class="text-muted">{{ e.tls.error }}</div>
+                        {% endif %}
+                    </td>
+                    <td class="small">
+                        {% if e.issuer_cn %}{{ e.issuer_cn }}
+                            {% if e.issuer_matches_export is false %}
+                            <span class="badge bg-info text-dark">{{ _('not in export') }}</span>
+                            {% endif %}
+                        {% else %}<span class="text-muted">—</span>{% endif %}
+                    </td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        </div>
+        {% endif %}
+        {% endif %}
+    </div>
+</div>
+
+{% if result.licensing and result.licensing.applications %}
+<div class="card mb-4">
+    <div class="card-header">
+        <i class="bi bi-receipt"></i> {{ _('License tier fit') }}
+        {% if result.licensing.required_tier %}
+        <span class="badge bg-primary">{{ _('needs') }}
+            {{ result.licensing.applications[0].fits[result.licensing.required_tier].label }}</span>
+        {% else %}
+        <span class="badge bg-warning text-dark">{{ _('no single tier fits') }}</span>
+        {% endif %}
+    </div>
+    <div class="card-body">
+        {% for note in result.licensing.notes %}
+        <div class="small"><i class="bi bi-dot"></i> {{ note }}</div>
+        {% endfor %}
+
+        <div class="table-responsive mt-3">
+        <table class="table table-sm mb-0 align-middle">
+            <thead><tr>
+                <th>{{ _('Prospective application') }}</th>
+                <th class="text-end">{{ _('Hostnames') }}</th>
+                <th class="text-end">{{ _('Origins') }}</th>
+                <th class="text-end">{{ _('Routing rules') }}</th>
+                {% for tier in ['legacy', 'advanced', 'premium'] %}
+                <th>{{ result.licensing.applications[0].fits[tier].label }}</th>
+                {% endfor %}
+            </tr></thead>
+            <tbody>
+            {% for a in result.licensing.applications %}
+                <tr>
+                    <td class="small"><code>{{ a.label }}</code>
+                        {% if a.services | length > 1 %}
+                        <div class="text-muted small">{{ a.services | join(', ') }}</div>
+                        {% endif %}
+                    </td>
+                    <td class="small text-end">{{ a.domains }}</td>
+                    <td class="small text-end">{{ a.origin_servers }}</td>
+                    <td class="small text-end">{{ a.rules_needed }}</td>
+                    {% for tier in ['legacy', 'advanced', 'premium'] %}
+                    <td class="small">
+                        {% set f = a.fits[tier] %}
+                        {% if f.fits %}
+                        <span class="badge bg-success">{{ _('fits') }}</span>
+                        {% elif f.fits is none %}
+                        <span class="badge bg-secondary">{{ _('not evaluated') }}</span>
+                        {% else %}
+                        <span class="badge bg-danger">{{ _('no') }}</span>
+                        <div class="text-muted">
+                            {% for b in f.breaches %}{{ b.text }}{% if not loop.last %}; {% endif %}{% endfor %}
+                        </div>
+                        {% endif %}
+                    </td>
+                    {% endfor %}
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        </div>
+    </div>
+</div>
+{% endif %}
+
+{% if result.reachability %}
+<div class="card mb-4 {% if result.reachability.blocking %}border-danger{% endif %}">
+    <div class="card-header">
+        <i class="bi bi-diagram-3 {% if result.reachability.blocking %}text-danger{% endif %}"></i>
+        {{ _('Origin reachability') }}
+        {% if result.reachability.blocking %}
+        <span class="badge bg-danger">{{ _('prerequisite') }}</span>
+        {% endif %}
+    </div>
+    <div class="card-body">
+        {% for note in result.reachability.notes %}
+        <div class="small"><i class="bi bi-dot"></i> {{ note }}</div>
+        {% endfor %}
+
+        {% if result.reachability.origins %}
+        <table class="table table-sm mt-3 mb-0">
+            <thead><tr>
+                <th>{{ _('Back-end server') }}</th><th>{{ _('Service') }}</th>
+                <th>{{ _('Address') }}</th>
+                <th>{{ _('Port') }}</th><th>{{ _('Reachable from WaaS') }}</th>
+            </tr></thead>
+            <tbody>
+            {% for o in result.reachability.origins %}
+                <tr>
+                    <td class="small"><code>{{ o.name }}</code></td>
+                    <td class="small">
+                        {% if o.service %}<code>{{ o.service }}</code>
+                        {% else %}<span class="text-muted">—</span>{% endif %}
+                    </td>
+                    <td class="small"><code>{{ o.address or '—' }}</code></td>
+                    <td class="small">{{ o.port or '—' }}</td>
+                    <td class="small">
+                        {% if o.kind == 'public' %}
+                        <span class="badge bg-success">{{ _('yes') }}</span>
+                        {% elif o.kind in ('private', 'loopback') %}
+                        <span class="badge bg-danger">{{ _('no — private address') }}</span>
+                        {% elif o.kind == 'hostname' %}
+                        <span class="badge bg-secondary">{{ _('name, not checked') }}</span>
+                        {% else %}
+                        <span class="badge bg-secondary">{{ _('unknown') }}</span>
+                        {% endif %}
+                    </td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        {% endif %}
+    </div>
+</div>
+{% endif %}
+
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-shield-check"></i> {{ _('Certificates') }}</div>
+    <div class="card-body">
+        {% for note in result.tls.notes %}
+        <div class="small {% if 'private key' in note %}fw-bold{% endif %}">
+            <i class="bi bi-dot"></i> {{ note }}
+        </div>
+        {% endfor %}
+
+        {% if result.tls.certificates %}
+        <div class="table-responsive mt-3">
+        <table class="table table-sm mb-0 align-middle">
+            <thead><tr>
+                <th>{{ _('Certificate') }}</th>
+                <th>{{ _('Covers') }}</th>
+                <th>{{ _('Expires') }}</th>
+                <th>{{ _('Private key') }}</th>
+                <th>{{ _('Action') }}</th>
+            </tr></thead>
+            <tbody>
+            {% for c in result.tls.certificates %}
+                <tr>
+                    <td><code>{{ c.name }}</code>
+                        {% if c.used_by %}
+                        <div class="text-muted small">{{ c.used_by | join(', ') }}</div>
+                        {% else %}
+                        <div><span class="badge bg-secondary">{{ _('not bound to a service') }}</span></div>
+                        {% endif %}
+                        {% if c.issuer %}
+                        <div class="text-muted small">{{ _('issued by') }} {{ c.issuer }}</div>
+                        {% endif %}
+                    </td>
+                    <td class="small">
+                        {% for n in c.names %}<code>{{ n }}</code>{% if not loop.last %}, {% endif %}
+                        {% else %}<span class="text-muted">—</span>{% endfor %}
+                    </td>
+                    <td class="small">
+                        {% if c.expires %}{{ c.expires }}
+                            {% if c.expired %}
+                            <span class="badge bg-danger">{{ _('expired') }}</span>
+                            {% elif c.days_remaining is not none and c.days_remaining <= 60 %}
+                            <span class="badge bg-warning text-dark">{{ c.days_remaining }}d</span>
+                            {% endif %}
+                        {% else %}<span class="text-muted">—</span>{% endif %}
+                    </td>
+                    <td>
+                        {% if not c.key_exportable_recorded %}
+                        <span class="badge bg-secondary">{{ _('not recorded') }}</span>
+                        {% elif c.key_exportable %}
+                        <span class="badge bg-success">{{ _('in export') }}</span>
+                        {% else %}
+                        <span class="badge bg-danger">{{ _('not exported') }}</span>
+                        {% endif %}
+                    </td>
+                    <td class="small">{{ c.action_label if c.action_label else c.action }}</td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        </div>
+        {% endif %}
+    </div>
+</div>
+
+{% for section in result.sections %}
+{% if section.findings %}
+<div class="card mb-4">
+    <div class="card-header">
+        {% if section.key == 'blockers' %}<i class="bi bi-x-octagon text-danger"></i>
+        {% elif section.key == 'decisions' %}<i class="bi bi-signpost-split text-warning"></i>
+        {% else %}<i class="bi bi-check2-circle text-success"></i>{% endif %}
+        {{ section.title }} <span class="text-muted">({{ section.findings | length }})</span>
+    </div>
+    <div class="card-body pb-0">
+        <p class="text-muted small">{{ section.blurb }}</p>
+    </div>
+    <div class="table-responsive">
+    <table class="table table-hover mb-0 align-middle">
+        <thead><tr>
+            <th>{{ _('Appliance feature') }}</th>
+            <th class="text-end">{{ _('In use') }}</th>
+            <th class="text-end">{{ _('Edited') }}</th>
+            <th>{{ _('In WaaS') }}</th>
+        </tr></thead>
+        <tbody>
+        {% for f in section.findings %}
+            <tr>
+                <td>
+                    <strong>{{ f.label }}</strong>
+                    <div class="text-muted small"><code>{{ f.type }}</code></div>
+                    {% if f.note %}<div class="small mt-1">{{ f.note }}</div>{% endif %}
+                    {% if f.unverified %}
+                    <span class="badge bg-warning text-dark mt-1">{{ _('unverified') }}</span>
+                    {% endif %}
+                    {% if not f.native_import %}
+                    <span class="badge bg-light text-dark border mt-1">{{ _('native importer does not carry this') }}</span>
+                    {% endif %}
+                </td>
+                <td class="text-end">
+                    {{ f.count }}
+                    {% if f.enabled_source and f.count != f.total_count %}
+                    <div class="text-muted" style="font-size:.75rem;"
+                         title="{{ _('read from %(gate)s', gate=f.gate) }}">{{ _('of %(n)d objects', n=f.total_count) }}</div>
+                    {% elif f.gate and not f.enabled_source %}
+                    <div class="text-warning" style="font-size:.75rem;">{{ _('objects, not uses') }}</div>
+                    {% endif %}
+                </td>
+                <td class="text-end">
+                    {% if f.edited %}{{ f.edited }}{% else %}<span class="text-muted">—</span>{% endif %}
+                </td>
+                <td class="small">
+                    {% if f.waas %}{{ f.waas }}{% else %}<span class="text-muted">{{ _('nothing equivalent') }}</span>{% endif %}
+                    <div class="text-muted" style="font-size:.75rem;">{{ f.source }}</div>
+                </td>
+            </tr>
+        {% endfor %}
+        </tbody>
+    </table>
+    </div>
+</div>
+{% endif %}
+{% endfor %}
+
+{% if result.learned or result.not_applicable or result.not_enabled %}
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-dash-circle"></i> {{ _('Deliberately not counted') }}</div>
+    <div class="card-body">
+        {% if result.not_enabled %}
+        <p class="small mb-1"><strong>{{ _('Present but switched off') }}</strong> —
+            {{ _('the appliance writes one of these per service whether or not the feature is used. Each was read and is off on every object, so none is counted as a gap.') }}</p>
+        <table class="table table-sm small mb-3">
+            <thead><tr>
+                <th>{{ _('Feature') }}</th><th class="text-end">{{ _('Objects') }}</th>
+                <th>{{ _('Field read') }}</th><th>{{ _('Evidence') }}</th>
+            </tr></thead>
+            <tbody>
+            {% for f in result.not_enabled %}
+            <tr>
+                <td>{{ f.label }} <code class="text-muted">{{ f.type }}</code></td>
+                <td class="text-end">{{ f.total_count }}</td>
+                <td><code>{{ f.gate }}</code></td>
+                <td class="text-muted">
+                    {%- if f.enabled_source == 'values' %}{{ _('every object read') }}
+                    {%- elif f.enabled_source == 'structural' %}{{ _('retained payloads') }}
+                    {%- else %}—{% endif %}
+                </td>
+            </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+        {% endif %}
+        {% if result.learned %}
+        <p class="small mb-1"><strong>{{ _('Relearned by WaaS') }}</strong> —
+            {{ _('adaptive profiling output. WaaS builds its own by watching traffic.') }}</p>
+        <p class="small">{% for q in result.learned %}
+            <code>{{ q.type }}</code> ({{ q.count }}){% if not loop.last %}, {% endif %}
+        {% endfor %}</p>
+        {% endif %}
+        {% if result.not_applicable %}
+        <p class="small mb-1"><strong>{{ _('Not applicable to a cloud service') }}</strong> —
+            {{ _('appliance and network management. Counting these as losses would rate every appliance complex.') }}</p>
+        <p class="small mb-0">{% for q in result.not_applicable %}
+            <code>{{ q.type }}</code>{% if not loop.last %}, {% endif %}
+        {% endfor %}</p>
+        {% endif %}
+    </div>
+</div>
+{% endif %}
+
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-question-circle"></i> {{ _('What this report could not determine') }}</div>
+    <div class="card-body">
+        {% for limit in result.limitations %}
+        <div class="small"><i class="bi bi-dot"></i> {{ limit }}</div>
+        {% endfor %}
+    </div>
+</div>
+{% endif %}
+
+{% if not envelope.get('recognised') %}
+<div class="alert alert-warning">
+    <i class="bi bi-exclamation-triangle"></i>
+    <strong>{{ _('Unfamiliar file shape.') }}</strong>
+    {{ envelope.get('detail') }}
+    {{ _('It was inventoried anyway, on a best-effort basis — treat the counts below
+         with care, and check that nothing was missed.') }}
+</div>
+{% endif %}
+
+<div class="row g-3 mb-4">
+    {% set stats = [
+        (_('Configured objects'), inventory.get('configured_count', 0), 'bi-sliders'),
+        (_('Learned (adaptive)'), inventory.get('adaptive_count', 0), 'bi-robot'),
+        (_('Object types'), inventory.get('type_count', 0), 'bi-tags'),
+        (_('Values redacted'), secrets.get('total_redacted', 0), 'bi-shield-lock')
+    ] %}
+    {% for label, value, icon in stats %}
+    <div class="col-6 col-lg-3">
+        <div class="card h-100">
+            <div class="card-body text-center">
+                <div class="text-muted small"><i class="bi {{ icon }}"></i> {{ label }}</div>
+                <div class="fs-3">{{ value }}</div>
+            </div>
+        </div>
+    </div>
+    {% endfor %}
+</div>
+
+{% if inventory.get('adaptive_count') %}
+<div class="alert alert-secondary">
+    <i class="bi bi-robot"></i>
+    <strong>{{ _('%(n)s of %(total)s objects are adaptive profiling output.',
+                 n=inventory.get('adaptive_count'),
+                 total=inventory.get('object_count')) }}</strong>
+    {{ _('These were learned by the appliance watching traffic, not configured by
+         anyone — WaaS rebuilds them by learning against your traffic rather than
+         importing them. The migration surface is the configured count, not the
+         total, and the difference is usually an order of magnitude.') }}
+</div>
+{% endif %}
+
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-file-earmark-code"></i> {{ _('File structure') }}</div>
+    <div class="card-body">
+        <dl class="row mb-0 small">
+            <dt class="col-sm-3">{{ _('Envelope') }}</dt>
+            <dd class="col-sm-9">
+                <code>{{ envelope.get('kind') }}</code> — {{ envelope.get('detail') }}
+            </dd>
+
+            <dt class="col-sm-3">{{ _('Top-level keys') }}</dt>
+            <dd class="col-sm-9">
+                {% for key in envelope.get('top_level_keys', []) %}
+                <code>{{ key }}</code>{% if not loop.last %}, {% endif %}
+                {% else %}
+                <span class="text-muted">{{ _('none') }}</span>
+                {% endfor %}
+            </dd>
+
+            {% if inventory.get('operations') %}
+            <dt class="col-sm-3">{{ _('Operations') }}</dt>
+            <dd class="col-sm-9">
+                {% for op in inventory.get('operations') %}
+                <span class="badge bg-light text-dark border">{{ op.operation }} × {{ op.count }}</span>
+                {% endfor %}
+            </dd>
+            {% endif %}
+
+            {% if envelope.get('untyped_entries') or envelope.get('unreadable_entries') %}
+            <dt class="col-sm-3">{{ _('Anomalies') }}</dt>
+            <dd class="col-sm-9">
+                {% if envelope.get('untyped_entries') %}
+                <div>{{ envelope.get('untyped_entries') }} {{ _('entries carried no type and are grouped as (untyped).') }}</div>
+                {% endif %}
+                {% if envelope.get('unreadable_entries') %}
+                <div>{{ envelope.get('unreadable_entries') }} {{ _('entries could not be read at all.') }}</div>
+                {% endif %}
+            </dd>
+            {% endif %}
+
+            {% for key, body in (envelope.get('other_top_level_sections') or {}).items() %}
+            <dt class="col-sm-3"><code>{{ key }}</code></dt>
+            <dd class="col-sm-9">
+                <pre class="small bg-light border rounded p-2 mb-0"
+                     style="max-height: 14rem; overflow: auto;">{{ body }}</pre>
+            </dd>
+            {% endfor %}
+        </dl>
+    </div>
+</div>
+
+<div class="card mb-4">
+    <div class="card-header"><i class="bi bi-shield-lock"></i> {{ _('What was stripped') }}</div>
+    <div class="card-body">
+        <p class="small text-muted">
+            {{ _('Values removed before anything was stored. The field names are kept —
+                 knowing a type has a bind_password field is useful; the value never is.') }}
+        </p>
+        {% if secrets.get('encrypted_wrappers') %}
+        <p class="mb-2">
+            <span class="badge bg-warning text-dark">{{ secrets.get('encrypted_wrappers') }}</span>
+            {{ _('values the appliance itself marked as encrypted.') }}
+        </p>
+        {% endif %}
+        {% if secrets.get('redacted_keys') %}
+        <div class="d-flex flex-wrap gap-1">
+            {% for entry in secrets.get('redacted_keys') %}
+            <span class="badge bg-light text-dark border font-monospace">
+                {{ entry.key }} × {{ entry.count }}</span>
+            {% endfor %}
+        </div>
+        {% elif not secrets.get('encrypted_wrappers') %}
+        <p class="text-muted mb-0">{{ _('Nothing matched a secret field name. Worth a second look — an appliance config usually holds some.') }}</p>
+        {% endif %}
+    </div>
+</div>
+
+<div class="card">
+    <div class="card-header">
+        <i class="bi bi-tags"></i> {{ _('Object types') }}
+        <span class="text-muted small">{{ _('— the keys the capability table gets written against') }}</span>
+    </div>
+    {% if types %}
+    <div class="table-responsive">
+        <table class="table table-hover mb-0 align-middle">
+            <thead>
+                <tr>
+                    <th>{{ _('Type') }}</th>
+                    <th class="text-end">{{ _('Configured') }}</th>
+                    <th class="text-end">{{ _('Learned') }}</th>
+                    <th class="text-end">{{ _('Named') }}</th>
+                    <th class="text-end">{{ _('Fields') }}</th>
+                    <th>{{ _('Nested objects') }}</th>
+                </tr>
+            </thead>
+            <tbody>
+            {% for t in types %}
+                <tr>
+                    <td><code>{{ t.type }}</code></td>
+                    <td class="text-end">{{ t.configured }}</td>
+                    <td class="text-end">
+                        {% if t.adaptive %}
+                        <span class="text-muted">{{ t.adaptive }}</span>
+                        {% else %}<span class="text-muted">—</span>{% endif %}
+                    </td>
+                    <td class="text-end">
+                        {% if t.name_count %}{{ t.name_count }}
+                        {% else %}<span class="text-muted">—</span>{% endif %}
+                    </td>
+                    <td class="text-end">{{ t.field_count }}</td>
+                    <td>
+                        {% for n in t.nested %}
+                        <span class="badge bg-info text-dark">{{ n.name }}</span>
+                        {% else %}
+                        <span class="text-muted small">—</span>
+                        {% endfor %}
+                    </td>
+                </tr>
+                <tr>
+                    <td colspan="6" class="pt-0">
+                        <details>
+                            <summary class="small text-muted" style="cursor: pointer;">
+                                {{ _('Fields and a sample') }}
+                            </summary>
+                            <div class="mt-2">
+                                {% if t.names %}
+                                <p class="small mb-1">
+                                    <strong>{{ _('Object names') }}</strong>
+                                    {% if t.names_truncated %}
+                                    <span class="text-muted">{{ _('(first %(n)s of %(total)s)',
+                                        n=t.names|length, total=t.name_count) }}</span>
+                                    {% endif %}
+                                </p>
+                                <p class="small mb-3">
+                                    {% for n in t.names %}
+                                    <code>{{ n }}</code>{% if not loop.last %}, {% endif %}
+                                    {% endfor %}
+                                    {% if t.names_truncated %}
+                                    <span class="text-muted">… {{ _('and %(n)s more',
+                                        n=t.names_truncated) }}</span>
+                                    {% endif %}
+                                </p>
+                                {% endif %}
+
+                                <table class="table table-sm table-bordered small mb-3">
+                                    <thead>
+                                        <tr>
+                                            <th>{{ _('Field') }}</th>
+                                            <th>{{ _('Kind') }}</th>
+                                            <th>{{ _('Present') }}</th>
+                                            <th>{{ _('Example') }}</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody>
+                                    {% for f in t.fields %}
+                                        <tr>
+                                            <td class="font-monospace">{{ f.name }}</td>
+                                            <td class="text-muted">{{ f.kinds | join(', ') }}</td>
+                                            <td>
+                                                {% if f.always %}
+                                                <span class="text-muted">{{ _('always') }}</span>
+                                                {% else %}
+                                                {{ f.present }}/{{ t.count }}
+                                                {% endif %}
+                                            </td>
+                                            <td class="font-monospace text-break">
+                                                {% if f.example is none %}
+                                                <span class="text-muted">—</span>
+                                                {% else %}{{ f.example }}{% endif %}
+                                            </td>
+                                        </tr>
+                                    {% endfor %}
+                                    </tbody>
+                                </table>
+
+                                {% for n in t.nested %}
+                                <p class="small mb-1">
+                                    <strong class="font-monospace">{{ n.name }}</strong>
+                                    {{ _('child keys:') }}
+                                    {% for k in n.child_keys %}
+                                    <code>{{ k }}</code>{% if not loop.last %}, {% endif %}
+                                    {% endfor %}
+                                </p>
+                                {% endfor %}
+
+                                {% if t.sample %}
+                                <p class="small text-muted mb-1">{{ _('First object of this type, as stored:') }}</p>
+                                <pre class="small bg-light border rounded p-2 mb-0"
+                                     style="max-height: 20rem; overflow: auto;">{{ t.sample | tojson(indent=2) }}</pre>
+                                {% endif %}
+                            </div>
+                        </details>
+                    </td>
+                </tr>
+            {% endfor %}
+            </tbody>
+        </table>
+    </div>
+    {% else %}
+    <div class="card-body">
+        <p class="text-muted mb-0">
+            {{ _('No configuration objects were found. Check that this is a Complete
+                 Configuration export rather than an Only Changes one.') }}
+        </p>
+    </div>
+    {% endif %}
+</div>
+{% endblock %}
