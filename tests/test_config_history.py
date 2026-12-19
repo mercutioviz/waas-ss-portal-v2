@@ -12,11 +12,17 @@ from app.waas_client import WaasApiError
 class StubClient:
     """Records calls instead of hitting the real WaaS API."""
 
-    def __init__(self, fail_on=None):
+    def __init__(self, fail_on=None, refuse_on=None):
         self.calls = []
         self.fail_on = fail_on
+        self.refuse_on = refuse_on
 
     def update_violation_response_policy(self, app_id, policy_name, data):
+        if policy_name == self.refuse_on:
+            raise WaasApiError(
+                'WaaS API error: HTTP 400', status_code=400,
+                response_data={'action': ['Follow up action is not editable']},
+            )
         if policy_name == self.fail_on:
             raise WaasApiError(f'boom on {policy_name}')
         self.calls.append(('update_violation_response_policy', app_id, policy_name, data))
@@ -368,3 +374,20 @@ class TestRevertPocMode:
         with pytest.raises(ValueError, match='no recorded policies'):
             revert_snapshot(snap, client_stub, user.id)
         assert client_stub.calls == []
+
+
+class TestRevertPocModeWithRefusals:
+    def test_revert_succeeds_when_a_policy_is_not_editable(self, app, db, user, account):
+        """A refused policy never changed, so there is nothing to restore. If
+        the refusal counted as a failure, PoC mode could never be turned off."""
+        stub = StubClient(refuse_on='Malformed Content Length(123)')
+        snap = ConfigSnapshot.record(
+            user_id=user.id, account_id=account.id, app_id='app-1.example.com',
+            resource_type='poc_mode_enable',
+            payload_before={'policies': [
+                {'name': 'Malformed Content Length(123)', 'action': 'Protect and Log'},
+                {'name': 'XSS(102)', 'action': 'Protect and Log'},
+            ]},
+        )
+        revert_snapshot(snap, stub, user.id)
+        assert snap.is_reverted is True

@@ -25,6 +25,7 @@ from app.security_dashboard import aggregate_waf_logs
 from app.routes.logs import QUICK_RANGES
 from app.fp_scoring import group_waf_logs
 from app.config_advisor import advise, compute_traffic_stats
+from app.greenlet_pool import pooled_map
 
 logger = logging.getLogger(__name__)
 
@@ -444,23 +445,9 @@ def security_config(account_id, app_id):
     except WaasApiError as e:
         logger.warning('Skipping recommendations for %s: %s', app_id, e)
 
-    # PoC mode card — degrades to "unavailable" rather than taking the page
-    # down, same as the recommendations panel above.
-    from app import poc_mode as pm
-
-    poc = None
-    try:
-        policies = pm.normalize_policies(client.get_violation_response_policies(app_id))
-        classified = pm.classify_policies(policies)
-        poc = {
-            'snapshot': pm.active_snapshot(account.id, app_id),
-            'to_change': classified['to_change'],
-            'geoip': classified['geoip'],
-            'geoip_status': pm.geoip_status(policies),
-        }
-    except WaasApiError as e:
-        logger.warning('Skipping PoC mode card for %s: %s', app_id, e)
-
+    # The PoC mode card is filled in by a fetch to poc_mode_status after the
+    # page renders. Reading the policy table costs seconds against a real
+    # application, and this page is slow enough already.
     return render_template(
         'applications/security.html',
         account=account,
@@ -469,9 +456,45 @@ def security_config(account_id, app_id):
         app_id=app_id,
         security_curl=security_curl,
         recommendations=recommendations,
-        poc=poc,
         can_write_account=can_write(perm),
     )
+
+
+@bp.route('/<int:account_id>/<app_id>/poc-mode/status')
+@login_required
+@limiter.limit("60 per minute")
+def poc_mode_status(account_id, app_id):
+    """JSON state for the PoC mode card, fetched after the page renders."""
+    from app import poc_mode as pm
+
+    client, account, perm = get_client_for_account(account_id)
+    if not client:
+        return jsonify({'available': False, 'error': 'Account not found'}), 404
+
+    snapshot = pm.active_snapshot(account.id, app_id)
+
+    try:
+        policies = pm.normalize_policies(client.get_violation_response_policies(app_id))
+    except WaasApiError as e:
+        logger.warning('PoC mode status unavailable for %s: %s', app_id, e)
+        return jsonify({'available': False, 'error': str(e)})
+
+    classified = pm.classify_policies(policies)
+    recorded = (snapshot.payload_before_dict.get('policies') or []) if snapshot else []
+
+    return jsonify({
+        'available': True,
+        'on': snapshot is not None,
+        'to_change': len(classified['to_change']),
+        'recorded': len(recorded) if snapshot else None,
+        'geoip_status': pm.geoip_status(policies),
+        'can_write': can_write(perm) and current_user.role != 'viewer',
+        'enabled_by': (snapshot.user.display_name if snapshot and snapshot.user else None),
+        'enabled_at': (snapshot.created_at.strftime('%Y-%m-%d %H:%M UTC')
+                       if snapshot and snapshot.created_at else None),
+        'snapshot_url': (url_for('config_history.view_snapshot', snapshot_id=snapshot.id)
+                         if snapshot else None),
+    })
 
 
 @bp.route('/<int:account_id>/<app_id>/security', methods=['POST'])
@@ -614,7 +637,7 @@ def poc_mode_enable(account_id, app_id):
         ]},
     )
 
-    results = pm.apply_poc_mode(client, app_id, to_change)
+    results = pm.apply_poc_mode(client, app_id, to_change, mapper=pooled_map)
 
     status = pm.geoip_status(policies)
     if status == 'missing':
@@ -624,12 +647,27 @@ def poc_mode_enable(account_id, app_id):
         flash(_('The GeoIP policy is not set to block, so nothing is enforcing '
                 'while PoC mode is on.'), 'warning')
 
-    if pm.all_succeeded(results):
-        flash(_('PoC mode on — %(count)d policies set to Allow and Log.',
-                count=len(results)), 'success')
+    changed = sum(1 for r in results if r['success'])
+    refused = pm.refusals(results)
+    failed = pm.failures(results)
+
+    if failed:
+        flash(_('PoC mode partially applied — %(count)d policies changed, but '
+                '%(failed)d could not be written: %(error)s. Turn PoC mode off to '
+                'roll the whole set back.',
+                count=changed, failed=len(failed), error=pm.error_summary(results)),
+              'danger')
     else:
-        flash(_('PoC mode partially applied: %(error)s. Turn PoC mode off to roll '
-                'the whole set back.', error=pm.error_summary(results)), 'danger')
+        flash(_('PoC mode on — %(count)d policies set to Allow and Log.',
+                count=changed), 'success')
+
+    if refused:
+        # Not a failure: WaaS always enforces these, so no POC can turn them off.
+        flash(_('%(count)d policies always enforce and cannot be changed, so they '
+                'are still blocking: %(names)s.',
+                count=len(refused),
+                names=', '.join(r['name'] for r in refused[:5])
+                      + ('…' if len(refused) > 5 else '')), 'info')
 
     AuditLog.log(
         user_id=current_user.id,
@@ -637,8 +675,8 @@ def poc_mode_enable(account_id, app_id):
         resource_type='application',
         resource_id=None,
         details=(f'PoC mode on for app {app_id} on account {account.account_name}: '
-                 f'{sum(1 for r in results if r["success"])}/{len(results)} policies '
-                 f'set to Allow and Log'),
+                 f'{changed}/{len(results)} policies set to Allow and Log, '
+                 f'{len(refused)} always-enforcing, {len(failed)} failed'),
         ip_address=request.remote_addr,
     )
 

@@ -6,7 +6,7 @@ not on the upstream. See docs/superpowers/specs/2026-12-18-poc-mode-design.md.
 
 import pytest
 
-from app.models import AuditLog, ConfigSnapshot, User, WaasAccount
+from app.models import AccountShare, AuditLog, ConfigSnapshot, User, WaasAccount
 from app.waas_client import WaasApiError
 
 
@@ -29,6 +29,7 @@ class StubClient:
         self.patched = []
 
     def get_violation_response_policies(self, app_id):
+        self.policy_reads = getattr(self, 'policy_reads', 0) + 1
         if self.read_error:
             raise self.read_error
         return self.policies
@@ -248,53 +249,48 @@ class TestPermissions:
 
 
 class TestSecurityPageCard:
+    """The card is now a shell the browser fills from poc_mode_status; the
+    on/off/warning behaviour is asserted against that endpoint in
+    TestLazyCardEndpoint."""
+
     def _url(self, account, app_id='app-1.example.com'):
         return f'/applications/{account.id}/{app_id}/security'
 
-    def test_offers_to_turn_poc_mode_on(self, logged_in_client, account, monkeypatch):
+    def test_renders_the_card_shell_pointing_at_the_status_endpoint(
+            self, logged_in_client, account, monkeypatch):
         _stub(monkeypatch, StubClient())
         resp = logged_in_client.get(self._url(account))
 
         assert resp.status_code == 200
-        assert _enable_url(account).encode() in resp.data
+        assert b'pocModeCard' in resp.data
+        assert f'/applications/{account.id}/app-1.example.com/poc-mode/status'.encode() in resp.data
 
-    def test_shows_poc_mode_on_with_who_turned_it_on(self, logged_in_client, account, user, monkeypatch):
+    def test_a_read_only_sharee_gets_the_card_but_no_toggle_forms(
+            self, client, db, viewer, user, account, monkeypatch):
+        db.session.add(AccountShare(account_id=account.id, user_id=viewer.id,
+                                    permission='read', granted_by=user.id))
+        db.session.commit()
         _stub(monkeypatch, StubClient())
-        logged_in_client.post(_enable_url(account), follow_redirects=True)
-
-        resp = logged_in_client.get(self._url(account))
-        assert _disable_url(account).encode() in resp.data
-        assert _enable_url(account).encode() not in resp.data
-        assert user.username.encode() in resp.data
-
-    def test_survives_a_policy_read_failure(self, logged_in_client, account, monkeypatch):
-        _stub(monkeypatch, StubClient(read_error=WaasApiError('policies unavailable')))
-        resp = logged_in_client.get(self._url(account))
+        _login_as(client, viewer)
+        resp = client.get(self._url(account))
 
         assert resp.status_code == 200
+        assert b'pocModeCard' in resp.data
         assert _enable_url(account).encode() not in resp.data
         assert _disable_url(account).encode() not in resp.data
 
-    def test_warns_on_the_page_when_geoip_is_missing(self, logged_in_client, account, monkeypatch):
-        _stub(monkeypatch, StubClient(policies=[XSS, SQLI]))
-        resp = logged_in_client.get(self._url(account))
-
-        assert resp.status_code == 200
-        assert b'No GeoIP policy was found on this application. With PoC mode on' in resp.data
-
-    def test_warns_on_the_page_when_geoip_is_not_enforcing(self, logged_in_client, account, monkeypatch):
-        geo_off = {'name': 'GeoIP Policy Matched(342)', 'action': 'Allow and Log'}
-        _stub(monkeypatch, StubClient(policies=[geo_off, XSS]))
-        resp = logged_in_client.get(self._url(account))
-
-        assert resp.status_code == 200
-        assert b'The GeoIP policy is not set to block. With PoC mode on' in resp.data
-
-    def test_shows_no_warning_when_geoip_is_enforcing(self, logged_in_client, account, monkeypatch):
+    def test_a_read_only_sharee_status_says_it_cannot_write(
+            self, client, db, viewer, user, account, monkeypatch):
+        db.session.add(AccountShare(account_id=account.id, user_id=viewer.id,
+                                    permission='read', granted_by=user.id))
+        db.session.commit()
         _stub(monkeypatch, StubClient())
-        resp = logged_in_client.get(self._url(account))
+        _login_as(client, viewer)
 
-        assert b'With PoC mode on, nothing would enforce' not in resp.data
+        data = client.get(
+            f'/applications/{account.id}/app-1.example.com/poc-mode/status').get_json()
+        assert data['available'] is True
+        assert data['can_write'] is False
 
 
 class TestStateAfterDisable:
@@ -313,14 +309,15 @@ class TestStateAfterDisable:
 
         assert active_snapshot(account.id, 'app-1.example.com') is None
 
-    def test_security_page_offers_enable_again_after_disable(self, logged_in_client, account, monkeypatch):
+    def test_status_reports_off_again_after_disable(self, logged_in_client, account, monkeypatch):
         _stub(monkeypatch, StubClient())
         logged_in_client.post(_enable_url(account), follow_redirects=True)
         logged_in_client.post(_disable_url(account), follow_redirects=True)
 
-        resp = logged_in_client.get(f'/applications/{account.id}/app-1.example.com/security')
-        assert _enable_url(account).encode() in resp.data
-        assert _disable_url(account).encode() not in resp.data
+        data = logged_in_client.get(
+            f'/applications/{account.id}/app-1.example.com/poc-mode/status').get_json()
+        assert data['on'] is False
+        assert data['to_change'] == 2
 
     def test_disable_twice_does_not_re_flip_the_policies(self, logged_in_client, account, monkeypatch):
         stub = _stub(monkeypatch, StubClient())
@@ -342,3 +339,43 @@ class TestStateAfterDisable:
             ('XSS(102)', {'action': 'Allow and Log'}),
             ('SQLi(101)', {'action': 'Allow and Log'}),
         ]
+
+
+class TestLazyCardEndpoint:
+    """The card's policy read costs ~2s against a real app, so the security
+    page must not block on it."""
+
+    def _url(self, account, app_id='app-1.example.com'):
+        return f'/applications/{account.id}/{app_id}/poc-mode/status'
+
+    def test_security_page_does_not_read_policies(self, logged_in_client, account, monkeypatch):
+        stub = _stub(monkeypatch, StubClient())
+        stub.policy_reads = 0
+        logged_in_client.get(f'/applications/{account.id}/app-1.example.com/security')
+        assert stub.policy_reads == 0
+
+    def test_status_endpoint_reports_off_with_a_count(self, logged_in_client, account, monkeypatch):
+        _stub(monkeypatch, StubClient())
+        resp = logged_in_client.get(self._url(account))
+
+        assert resp.status_code == 200
+        data = resp.get_json()
+        assert data['on'] is False
+        assert data['to_change'] == 2
+        assert data['geoip_status'] == 'enforcing'
+
+    def test_status_endpoint_reports_on(self, logged_in_client, account, monkeypatch):
+        _stub(monkeypatch, StubClient())
+        logged_in_client.post(_enable_url(account), follow_redirects=True)
+
+        data = logged_in_client.get(self._url(account)).get_json()
+        assert data['on'] is True
+        assert data['recorded'] == 2
+        assert data['enabled_by']
+
+    def test_status_endpoint_reports_a_read_failure(self, logged_in_client, account, monkeypatch):
+        _stub(monkeypatch, StubClient(read_error=WaasApiError('policies unavailable')))
+        resp = logged_in_client.get(self._url(account))
+
+        assert resp.status_code == 200
+        assert resp.get_json()['available'] is False

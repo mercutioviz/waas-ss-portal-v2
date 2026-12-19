@@ -63,15 +63,10 @@
 </div>
 {% endif %}
 
-{% if poc %}
-<div class="card mb-4 {% if poc.snapshot %}border-danger{% endif %}">
-    <div class="card-header {% if poc.snapshot %}bg-danger-subtle{% endif %} d-flex justify-content-between align-items-center">
+<div class="card mb-4" id="pocModeCard" data-status-url="{{ url_for('applications.poc_mode_status', account_id=account.id, app_id=app_id) }}">
+    <div class="card-header d-flex justify-content-between align-items-center">
         <h5 class="mb-0"><i class="bi bi-globe-americas"></i> {{ _('PoC Mode') }}
-            {% if poc.snapshot %}
-            <span class="badge bg-danger ms-2">{{ _('On') }}</span>
-            {% else %}
-            <span class="badge bg-secondary ms-2">{{ _('Off') }}</span>
-            {% endif %}
+            <span class="badge bg-secondary ms-2" id="pocModeBadge">{{ _('checking…') }}</span>
         </h5>
     </div>
     <div class="card-body">
@@ -79,57 +74,28 @@
             {{ _('Drops every blocking violation response policy to "Allow and Log" except the GeoIP policy, so a proof-of-concept can show geo blocking enforcing while nothing else does. Touches the violation response table only — not IP reputation, not protection mode.') }}
         </p>
 
-        {% if poc.geoip_status == 'missing' %}
-        <div class="alert alert-warning py-2">
-            <i class="bi bi-exclamation-triangle"></i>
-            {{ _('No GeoIP policy was found on this application. With PoC mode on, nothing would enforce.') }}
-        </div>
-        {% elif poc.geoip_status == 'not_enforcing' %}
-        <div class="alert alert-warning py-2">
-            <i class="bi bi-exclamation-triangle"></i>
-            {{ _('The GeoIP policy is not set to block. With PoC mode on, nothing would enforce.') }}
-        </div>
-        {% endif %}
+        <div id="pocModeWarning" class="alert alert-warning py-2 d-none"></div>
+        <p class="mb-3" id="pocModeDetail"><span class="spinner-border spinner-border-sm"></span> {{ _('Reading the violation response policies…') }}</p>
 
-        {% if poc.snapshot %}
-        <p class="mb-3">
-            {{ _('Turned on by') }}
-            <strong>{{ poc.snapshot.user.username if poc.snapshot.user else _('an unknown user') }}</strong>
-            {{ _('on') }} {{ poc.snapshot.created_at | datetime_format }} —
-            <a href="{{ url_for('config_history.view_snapshot', snapshot_id=poc.snapshot.id) }}">
-                {{ _('%(count)d policies recorded', count=poc.snapshot.payload_before_dict.get('policies', []) | length) }}
-            </a>.
-            {{ _('Turning it off restores exactly that state, overwriting anything changed since.') }}
-        </p>
         {% if user_can_write and can_write_account %}
-        <form method="POST" action="{{ url_for('applications.poc_mode_disable', account_id=account.id, app_id=app_id) }}">
+        <form method="POST" class="d-none" id="pocModeEnableForm"
+              action="{{ url_for('applications.poc_mode_enable', account_id=account.id, app_id=app_id) }}">
+            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+            <button type="submit" class="btn btn-outline-danger">
+                <i class="bi bi-toggle-on"></i> {{ _('Turn PoC Mode On') }}
+            </button>
+            <span class="text-muted small ms-2">{{ _('This can take a few seconds.') }}</span>
+        </form>
+        <form method="POST" class="d-none" id="pocModeDisableForm"
+              action="{{ url_for('applications.poc_mode_disable', account_id=account.id, app_id=app_id) }}">
             <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
             <button type="submit" class="btn btn-danger">
                 <i class="bi bi-toggle-off"></i> {{ _('Turn PoC Mode Off') }}
             </button>
         </form>
         {% endif %}
-
-        {% else %}
-        <p class="mb-3">
-            {% if poc.to_change %}
-            {{ _('%(count)d policies are currently blocking and would be set to "Allow and Log".', count=poc.to_change | length) }}
-            {% else %}
-            {{ _('No violation response policy is currently blocking — there is nothing to change.') }}
-            {% endif %}
-        </p>
-        {% if user_can_write and can_write_account and poc.to_change %}
-        <form method="POST" action="{{ url_for('applications.poc_mode_enable', account_id=account.id, app_id=app_id) }}">
-            <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
-            <button type="submit" class="btn btn-outline-danger">
-                <i class="bi bi-toggle-on"></i> {{ _('Turn PoC Mode On') }}
-            </button>
-        </form>
-        {% endif %}
-        {% endif %}
     </div>
 </div>
-{% endif %}
 
 {% if security %}
 <div class="row g-4">
@@ -470,6 +436,73 @@
 {% endblock %}
 
 {% block extra_js %}
+<script>
+// PoC mode card. The policy table takes seconds to read on a real
+// application, so the page renders first and this fills the card in.
+(function() {
+    var card = document.getElementById('pocModeCard');
+    if (!card) return;
+
+    var badge  = document.getElementById('pocModeBadge');
+    var detail = document.getElementById('pocModeDetail');
+    var warn   = document.getElementById('pocModeWarning');
+
+    function show(id) {
+        var el = document.getElementById(id);
+        if (el) el.classList.remove('d-none');
+    }
+
+    fetch(card.dataset.statusUrl, {headers: {'Accept': 'application/json'}})
+        .then(function(r) { return r.json(); })
+        .then(function(d) {
+            if (!d.available) {
+                badge.textContent = {{ _('unavailable') | tojson }};
+                detail.textContent = {{ _('The violation response policies could not be read, so PoC mode cannot be changed from here.') | tojson }};
+                return;
+            }
+
+            if (d.geoip_status === 'missing') {
+                warn.textContent = {{ _('No GeoIP policy was found on this application. With PoC mode on, nothing would enforce.') | tojson }};
+                warn.classList.remove('d-none');
+            } else if (d.geoip_status === 'not_enforcing') {
+                warn.textContent = {{ _('The GeoIP policy is not set to block. With PoC mode on, nothing would enforce.') | tojson }};
+                warn.classList.remove('d-none');
+            }
+
+            if (d.on) {
+                card.classList.add('border-danger');
+                badge.className = 'badge bg-danger ms-2';
+                badge.textContent = {{ _('On') | tojson }};
+                var who = d.enabled_by || {{ _('an unknown user') | tojson }};
+                detail.innerHTML = '';
+                detail.appendChild(document.createTextNode(
+                    {{ _('Turned on by') | tojson }} + ' ' + who +
+                    (d.enabled_at ? ' ' + {{ _('on') | tojson }} + ' ' + d.enabled_at : '') + ' — '));
+                var a = document.createElement('a');
+                a.href = d.snapshot_url;
+                a.textContent = d.recorded + ' ' + {{ _('policies recorded') | tojson }};
+                detail.appendChild(a);
+                detail.appendChild(document.createTextNode('. ' +
+                    {{ _('Turning it off restores exactly that state, overwriting anything changed since.') | tojson }}));
+                if (d.can_write) show('pocModeDisableForm');
+            } else {
+                badge.className = 'badge bg-secondary ms-2';
+                badge.textContent = {{ _('Off') | tojson }};
+                if (d.to_change) {
+                    detail.textContent = d.to_change + ' ' +
+                        {{ _('policies are currently blocking and would be set to "Allow and Log".') | tojson }};
+                    if (d.can_write) show('pocModeEnableForm');
+                } else {
+                    detail.textContent = {{ _('No violation response policy is currently blocking — there is nothing to change.') | tojson }};
+                }
+            }
+        })
+        .catch(function() {
+            badge.textContent = {{ _('unavailable') | tojson }};
+            detail.textContent = {{ _('The PoC mode status could not be loaded.') | tojson }};
+        });
+})();
+</script>
 {% if security and current_user.role != 'viewer' %}
 <script>
 (function() {

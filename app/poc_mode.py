@@ -61,24 +61,78 @@ def active_snapshot(account_id, app_id):
     )
 
 
-def _write_policies(client, app_id, items):
+#: Substring WaaS uses when a policy's action may not be changed at all.
+#: Matching the vendor's prose is brittle, but it is the only signal: the
+#: status is a plain 400 and the body is ``{"action": ["Follow up action is
+#: not editable"]}``. If the wording changes, refusals degrade to ordinary
+#: failures — noisy, not dangerous.
+REFUSAL_MARKER = 'not editable'
+
+
+def api_detail(error):
+    """The API's own explanation, not the generic "HTTP 400".
+
+    ``WaasClient`` builds the exception message from the status line and puts
+    the response body in ``response_data``, so ``str(e)`` alone tells a user
+    nothing about why their request was rejected.
+    """
+    data = getattr(error, 'response_data', None)
+    messages = []
+    if isinstance(data, dict):
+        for field, value in data.items():
+            if isinstance(value, (list, tuple)):
+                messages += [f'{field}: {m}' for m in value]
+            else:
+                messages.append(f'{field}: {value}')
+    elif isinstance(data, str) and data.strip():
+        messages.append(data.strip())
+    return '; '.join(messages) or str(error)
+
+
+def _is_refusal(error):
+    """True when WaaS will not let this policy's action change at all.
+
+    Some policies are protocol checks WaaS always enforces — Malformed
+    Content Length(123) is one — and it rejects any attempt to make them
+    permissive. That is an expected outcome, not a failure: the POC is still
+    correct, and because the policy never changed there is nothing to restore
+    when PoC mode is turned off.
+    """
+    return (getattr(error, 'status_code', None) == 400
+            and REFUSAL_MARKER in api_detail(error).lower())
+
+
+def _sequential_map(fn, items):
+    return [fn(item) for item in items]
+
+
+def _write_policies(client, app_id, items, mapper=None):
     """PATCH each (name, payload) pair, recording the outcome per policy.
 
     Never raises: one policy the API refuses must not abandon the rest, and
     the caller needs to know exactly which ones landed. Same contract as
     ``app/config_apply.py:apply_config``.
+
+    ``mapper(fn, items) -> list`` lets a caller run the writes concurrently.
+    It defaults to sequential because this module knows nothing about
+    greenlets or app contexts; see ``app/greenlet_pool.py`` for the pooled one
+    the routes pass in. A mapper must preserve input order.
     """
-    results = []
-    for name, payload in items:
+    mapper = mapper or _sequential_map
+
+    def write(item):
+        name, payload = item
         try:
             client.update_violation_response_policy(app_id, name, payload)
-            results.append({'name': name, 'success': True, 'error': None})
+            return {'name': name, 'success': True, 'refused': False, 'error': None}
         except WaasApiError as e:
-            results.append({'name': name, 'success': False, 'error': str(e)})
-    return results
+            return {'name': name, 'success': False,
+                    'refused': _is_refusal(e), 'error': api_detail(e)}
+
+    return list(mapper(write, list(items)))
 
 
-def apply_poc_mode(client, app_id, to_change):
+def apply_poc_mode(client, app_id, to_change, mapper=None):
     """Drop each policy to ``Allow and Log``, touching no other field.
 
     Only ``action`` is sent, so ``deny_response``, ``response_page`` and the
@@ -88,10 +142,11 @@ def apply_poc_mode(client, app_id, to_change):
     return _write_policies(
         client, app_id,
         [(p['name'], {'action': POC_ACTION}) for p in to_change],
+        mapper=mapper,
     )
 
 
-def restore_policies(client, app_id, recorded):
+def restore_policies(client, app_id, recorded, mapper=None):
     """Replay recorded policy objects, minus the name that addresses them.
 
     A blind restore: whatever a policy looks like now, it goes back to what
@@ -105,20 +160,35 @@ def restore_policies(client, app_id, recorded):
             for p in recorded
             if isinstance(p.get('name'), str) and p['name']
         ],
+        mapper=mapper,
     )
 
 
+def failures(results):
+    """Writes that genuinely went wrong — refusals are not among them."""
+    return [r for r in results if not r['success'] and not r['refused']]
+
+
+def refusals(results):
+    """Policies WaaS will not let PoC mode change. An expected outcome."""
+    return [r for r in results if r['refused']]
+
+
 def all_succeeded(results):
-    """True if every attempted write succeeded, and at least one ran."""
+    """True if every attempted write actually landed, and at least one ran.
+
+    Strict: a refusal is not a success. Callers deciding whether something
+    went *wrong* want ``failures()`` instead.
+    """
     return bool(results) and all(r['success'] for r in results)
 
 
 def error_summary(results):
-    """Human-readable summary of failed writes, or None if all succeeded."""
-    failures = [r for r in results if not r['success']]
-    if not failures:
+    """Human-readable summary of genuine failures, or None if there were none."""
+    bad = failures(results)
+    if not bad:
         return None
-    return '; '.join(f"{r['name']}: {r['error']}" for r in failures)
+    return '; '.join(f"{r['name']}: {r['error']}" for r in bad)
 
 
 def normalize_policies(payload):
