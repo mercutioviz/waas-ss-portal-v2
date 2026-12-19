@@ -200,8 +200,14 @@ def arm(user_id, account, *, app_id, app_name, change_at, duration,
 
 
 def _child(comparison, label, window, *, rows_expected=0):
-    """One window of a comparison, as an ordinary `LogPull`."""
-    from app.background_tasks import COMPARISON_RAW_RETENTION_DAYS
+    """One window of a comparison, as an ordinary `LogPull`.
+
+    Called from `arm()` (inside a Flask request, which always has an app
+    context) and from `ensure_after_window()` (inside `run_traffic_comparison`'s
+    `with app.app_context():` block in app.background_tasks) — both callers
+    reliably have an app context, so `settings.get` is safe here.
+    """
+    from app import settings
 
     span = window.end - window.start
     return LogPull(
@@ -223,7 +229,7 @@ def _child(comparison, label, window, *, rows_expected=0):
         pinned=comparison.pinned,
         raw_expires_at=(None if comparison.pinned else
                         datetime.utcnow() + timedelta(
-                            days=COMPARISON_RAW_RETENTION_DAYS)),
+                            days=settings.get('comparison_raw_retention_days'))),
     )
 
 

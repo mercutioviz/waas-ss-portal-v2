@@ -22,8 +22,10 @@ def login():
         user = User.query.filter_by(username=form.username.data).first()
 
         # Account lockout check
-        if user and (user.failed_login_attempts or 0) >= 5 and user.last_failed_login:
-            lockout_duration = 15  # minutes
+        from app import settings
+        lockout_threshold = settings.get('lockout_threshold')
+        if user and (user.failed_login_attempts or 0) >= lockout_threshold and user.last_failed_login:
+            lockout_duration = settings.get('lockout_duration_minutes')
             elapsed = (datetime.utcnow() - user.last_failed_login).total_seconds() / 60
             if elapsed < lockout_duration:
                 remaining = int(lockout_duration - elapsed) + 1
@@ -188,8 +190,10 @@ def reset_password(token):
     if request.method == 'POST':
         password = request.form.get('password', '')
         confirm = request.form.get('password_confirm', '')
-        if len(password) < 8:
-            flash(_('Password must be at least 8 characters.'), 'danger')
+        from app import settings
+        min_length = settings.get('password_min_length')
+        if len(password) < min_length:
+            flash(_('Password must be at least %(min_length)s characters.', min_length=min_length), 'danger')
             return render_template('auth/reset_password.html')
         if password != confirm:
             flash(_('Passwords do not match.'), 'danger')

@@ -86,6 +86,14 @@ msgstr "Apellido (opcional)"
 msgid "Password must be at least 8 characters"
 msgstr "La contraseña debe tener al menos 8 caracteres"
 
+#: app/forms.py:25
+msgid "Password must be at least %(min_length)s characters"
+msgstr "La contraseña debe tener al menos %(min_length)s caracteres"
+
+#: app/routes/auth.py:196
+msgid "Password must be at least %(min_length)s characters."
+msgstr "La contraseña debe tener al menos %(min_length)s caracteres."
+
 #: app/forms.py:52 app/forms.py:201 app/templates/auth/login.html:30
 msgid "Enter password"
 msgstr "Ingrese contraseña"
@@ -606,6 +614,18 @@ msgstr "Configuración de endpoints"
 msgid "Create Template"
 msgstr "Crear plantilla"
 
+#: app/forms.py:817
+msgid "Save Settings"
+msgstr "Guardar configuración"
+
+#: app/forms.py:837
+msgid "The expiry warning must be less than the session lifetime."
+msgstr "El aviso de expiración debe ser menor que la duración de la sesión."
+
+#: app/forms.py:843
+msgid "Raw row retention must be shorter than analysis retention."
+msgstr "La retención de filas sin procesar debe ser menor que la retención del análisis."
+
 #: app/routes/accounts.py:48 app/routes/accounts.py:64
 #, python-format
 msgid "Account \"%(name)s\" added successfully."
@@ -746,6 +766,45 @@ msgstr "El usuario \"%(username)s\" ha sido habilitado."
 #, python-format
 msgid "User \"%(username)s\" has been disabled."
 msgstr "El usuario \"%(username)s\" ha sido deshabilitado."
+
+#: app/routes/admin.py:369
+msgid "WaaS Self-Service Portal: test email"
+msgstr "Portal de autoservicio WaaS: correo de prueba"
+
+#: app/routes/admin.py:371
+msgid "This is a test message sent from the portal's admin settings page to confirm the configured SMTP relay works."
+msgstr "Este es un mensaje de prueba enviado desde la página de configuración de administración del portal para confirmar que el relé SMTP configurado funciona."
+
+#: app/routes/admin.py:375
+msgid "SMTP relay did not respond in time."
+msgstr "El relé SMTP no respondió a tiempo."
+
+#: app/routes/admin.py:378
+#, python-format
+msgid "Could not send test email: %(error)s"
+msgstr "No se pudo enviar el correo de prueba: %(error)s"
+
+#: app/routes/admin.py:380
+#, python-format
+msgid "Test email sent to %(email)s."
+msgstr "Correo de prueba enviado a %(email)s."
+
+#: app/templates/admin/settings.html:3 app/templates/admin/settings.html:9
+#: app/templates/admin/settings.html:15
+msgid "Settings"
+msgstr "Configuración"
+
+#: app/templates/admin/settings.html:19
+msgid "Email (SMTP)"
+msgstr "Correo electrónico (SMTP)"
+
+#: app/templates/admin/settings.html:22
+msgid "The full administered-settings form is on its way. For now, use this to confirm the configured SMTP relay actually works."
+msgstr "El formulario completo de configuración administrada está en camino. Por ahora, úselo para confirmar que el relé SMTP configurado realmente funciona."
+
+#: app/templates/admin/settings.html:28
+msgid "Send test email"
+msgstr "Enviar correo de prueba"
 
 #: app/routes/applications.py:55
 msgid "v2 credentials not available — using v4 API."
@@ -3898,6 +3957,110 @@ msgstr "modificados"
 #: app/templates/templates/view.html:304
 msgid "removed"
 msgstr "eliminados"
+
+#: app/routes/admin.py:376
+msgid "Saved %(n)s setting(s)."
+msgstr "Se guardaron %(n)s ajuste(s)."
+
+#: app/routes/admin.py:378
+msgid "No changes to save."
+msgstr "No hay cambios que guardar."
+
+#: app/routes/admin.py:382
+msgid "Nothing was saved — please correct the errors below."
+msgstr "No se guardó nada: corrija los errores que aparecen abajo."
+
+#: app/routes/admin.py:458 app/routes/admin.py:519
+msgid "That request could not be verified. Please try again."
+msgstr "No se pudo verificar la solicitud. Inténtelo de nuevo."
+
+#: app/routes/admin.py:415
+msgid "That setting cannot be reset."
+msgstr "Ese ajuste no se puede restablecer."
+
+#: app/routes/admin.py:420
+msgid "\"%(label)s\" is already at its default."
+msgstr "«%(label)s» ya tiene su valor predeterminado."
+
+#: app/routes/admin.py:430
+msgid "\"%(label)s\" reset to its default."
+msgstr "«%(label)s» se restableció a su valor predeterminado."
+
+#: app/templates/admin/settings.html:23
+msgid "enabled"
+msgstr "activado"
+
+#: app/templates/admin/settings.html:23
+msgid "disabled"
+msgstr "desactivado"
+
+#: app/templates/admin/settings.html:25
+msgid "(empty)"
+msgstr "(vacío)"
+
+#: app/templates/admin/settings.html:33
+msgid "Restart required"
+msgstr "Requiere reinicio"
+
+#: app/templates/admin/settings.html:38
+msgid "Takes effect on save"
+msgstr "Se aplica al guardar"
+
+#: app/templates/admin/settings.html:49
+msgid ""
+"These values are stored in the database and override the ones the service "
+"starts with. Each field shows the default it falls back to; Reset deletes "
+"the stored value rather than writing the default into it, so the setting "
+"keeps tracking the default if a later release changes it."
+msgstr ""
+"Estos valores se guardan en la base de datos y reemplazan los que el "
+"servicio usa al iniciarse. Cada campo muestra el valor predeterminado al que "
+"vuelve; Restablecer elimina el valor guardado en lugar de escribir el "
+"predeterminado, de modo que el ajuste sigue el predeterminado si una versión "
+"posterior lo cambia."
+
+#: app/templates/admin/settings.html:48
+msgid ""
+"The security token for this page is no longer valid, usually because the "
+"page was left open for more than an hour. Nothing was saved. Reload this "
+"page and make your changes again."
+msgstr ""
+"El token de seguridad de esta página ya no es válido, normalmente porque la "
+"página estuvo abierta más de una hora. No se guardó nada. Vuelva a cargar "
+"esta página y haga sus cambios de nuevo."
+
+#: app/templates/admin/settings.html:76
+msgid "Reset to default"
+msgstr "Restablecer al valor predeterminado"
+
+#: app/templates/admin/settings.html:77
+msgid "Reset"
+msgstr "Restablecer"
+
+#: app/templates/admin/settings.html:93
+msgid "Leave empty to keep the current value"
+msgstr "Déjelo vacío para conservar el valor actual"
+
+#: app/templates/admin/settings.html:105
+msgid "Default:"
+msgstr "Predeterminado:"
+
+#: app/templates/admin/settings.html:108
+msgid "Range: %(min)s–%(max)s"
+msgstr "Intervalo: %(min)s–%(max)s"
+
+#: app/templates/admin/settings.html:121
+msgid "Sends a message to your own address using the saved settings above."
+msgstr ""
+"Envía un mensaje a su propia dirección usando los ajustes guardados arriba."
+
+#: app/templates/admin/settings.html:82
+msgid ""
+"Reset \"%(label)s\" to its default? Any unsaved changes on this page will "
+"be lost."
+msgstr ""
+"¿Restablecer «%(label)s» a su valor predeterminado? Se perderán los cambios "
+"que no haya guardado en esta página."
 
 #~ msgid "Update Security Config"
 #~ msgstr "Actualizar configuración de seguridad"

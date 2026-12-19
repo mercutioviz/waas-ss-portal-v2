@@ -215,8 +215,26 @@ document.addEventListener('DOMContentLoaded', function () {
     // -------------------------------------------------------
     var isAuthenticated = document.body.getAttribute('data-authenticated') === 'true';
     if (isAuthenticated) {
-        var WARNING_MS = 28 * 60 * 1000;   // 28 minutes
-        var LOGOUT_MS = 30 * 60 * 1000;    // 30 minutes
+        // The server administers the session lifetime (app.settings,
+        // 'session_lifetime_minutes' / 'session_warning_minutes'); the body
+        // carries its effective value so this timer can never silently
+        // disagree with the one guarding the cookie server-side. The 30/2
+        // fallback only applies to a page rendered before this feature
+        // existed (a stale cache) and matches the literals this replaces.
+        var lifetimeMinutes = parseInt(document.body.getAttribute('data-session-lifetime-minutes'), 10);
+        if (isNaN(lifetimeMinutes)) lifetimeMinutes = 30;
+        var warningMinutes = parseInt(document.body.getAttribute('data-session-warning-minutes'), 10);
+        if (isNaN(warningMinutes)) warningMinutes = 2;
+        var WARNING_MS = (lifetimeMinutes - warningMinutes) * 60 * 1000;
+        var LOGOUT_MS = lifetimeMinutes * 60 * 1000;
+
+        // Throttle for the keepalive activity triggers: /auth/keepalive is
+        // rate-limited to 100/min, and a mousemove stream can fire far faster
+        // than that. The unthrottled "Continue Session" button is a single
+        // deliberate click and does not go through this.
+        var KEEPALIVE_THROTTLE_MS = 60 * 1000;
+        var lastKeepaliveSentAt = 0;
+
         var warningTimer, logoutTimer;
         var sessionWarningModal = document.getElementById('sessionWarningModal');
         var sessionModalInstance = sessionWarningModal ? new bootstrap.Modal(sessionWarningModal) : null;
@@ -239,10 +257,23 @@ document.addEventListener('DOMContentLoaded', function () {
         }
 
         function keepAlive() {
+            lastKeepaliveSentAt = Date.now();
             fetch('/auth/keepalive', { method: 'POST', headers: { 'X-Requested-With': 'XMLHttpRequest' } })
                 .then(function () { resetSessionTimers(); })
                 .catch(function () {});
             if (sessionModalInstance) sessionModalInstance.hide();
+        }
+
+        // Activity extends the session server-side too, at most once per
+        // throttle window -- otherwise the local timers keep rearming for
+        // another full lifetime while the server-side cookie keeps ageing on
+        // its own schedule, and the session dies with no warning ever shown.
+        function throttledKeepAlive() {
+            var now = Date.now();
+            if (now - lastKeepaliveSentAt < KEEPALIVE_THROTTLE_MS) return;
+            lastKeepaliveSentAt = now;
+            fetch('/auth/keepalive', { method: 'POST', headers: { 'X-Requested-With': 'XMLHttpRequest' } })
+                .catch(function () {});
         }
 
         // Continue Session button
@@ -251,10 +282,12 @@ document.addEventListener('DOMContentLoaded', function () {
             continueBtn.addEventListener('click', keepAlive);
         }
 
-        // Reset timers on user activity
+        // Reset timers on user activity, and tell the server at most once
+        // per throttle window.
         ['click', 'keypress', 'mousemove', 'scroll'].forEach(function (evt) {
             document.addEventListener(evt, function () {
                 resetSessionTimers();
+                throttledKeepAlive();
             }, { passive: true });
         });
 

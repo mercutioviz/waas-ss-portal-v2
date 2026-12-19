@@ -28,6 +28,15 @@ socketio = SocketIO()
 # Set by gunicorn.conf.py, which the arbiter loads before it preloads the app.
 SCHEDULER_DEFER_ENV = 'WAAS_SCHEDULER_DEFERRED'
 
+#: The administered settings `inject_version` puts in every template context.
+#: Named here rather than inline so the degrade path below cannot fall out of
+#: step with the read path above it.
+_TEMPLATE_SETTING_KEYS = (
+    'session_lifetime_minutes',
+    'session_warning_minutes',
+    'app_name',
+)
+
 
 def scheduler_start_is_deferred():
     """True when this process must register jobs but not start the scheduler.
@@ -261,9 +270,44 @@ def create_app(config_name='default'):
     # Context processor to inject version and date into all templates
     @app.context_processor
     def inject_version():
-        """Make version available to all templates"""
+        """Make version, the administered session timer values, and the
+        administered app name available to all templates (and to templates
+        rendered outside a request, e.g. scheduled report emails -- this is
+        an app-level context processor, registered under the `None` key that
+        Flask's `update_template_context` always applies, request or not).
+
+        The three settings reads degrade to their registry defaults the same
+        way `sync_administered_settings` below does, and for a stronger
+        reason: a context processor runs on *every* render, including the one
+        `handle_500` does. Letting a settings-table read raise here would
+        take down every page and then the error page with it -- the second
+        failure happens inside error handling, so the visitor gets a bare
+        WSGI failure rather than `errors/500.html`. Real triggers are the
+        table missing on a fresh deploy, SQLite `database is locked` under a
+        long log pull, and a full disk.
+        """
         from config import VERSION
-        return {'app_version': VERSION, 'today_date': datetime.utcnow().date()}
+
+        from sqlalchemy.exc import SQLAlchemyError
+
+        from app import settings
+        from app.settings_registry import REGISTRY
+        try:
+            administered = {key: settings.get(key) for key in _TEMPLATE_SETTING_KEYS}
+        except SQLAlchemyError:
+            # No `exc_info`: on a request, `sync_administered_settings` has
+            # already logged this failure with its traceback, and this line
+            # runs once per render rather than once per request.
+            app.logger.warning(
+                'Could not read administered settings for this render; '
+                'using registry defaults')
+            administered = {key: REGISTRY[key].default for key in _TEMPLATE_SETTING_KEYS}
+
+        return {
+            'app_version': VERSION,
+            'today_date': datetime.utcnow().date(),
+            **administered,
+        }
 
     # Context processor to inject locale into all templates
     @app.context_processor
@@ -300,6 +344,28 @@ def create_app(config_name='default'):
                 account = accounts[0]
                 session['current_account_id'] = account.id
         g.current_account = account
+
+    # Push administered settings into app.config before anything else this
+    # request touches it (a WaasClient built further down reads
+    # WAAS_API_TIMEOUT at construction). Runs every request, rather than only
+    # once at startup, so a save on the settings page takes effect on the
+    # very next request instead of needing a restart.
+    @app.before_request
+    def sync_administered_settings():
+        if request.endpoint == 'static':
+            return
+        from sqlalchemy.exc import SQLAlchemyError
+
+        from app import settings
+        try:
+            settings.sync_to_config(app)
+        except SQLAlchemyError:
+            # The settings table may not exist yet (migrations not run) or
+            # the DB may be briefly unreachable. Falling back to whatever
+            # app.config already holds beats taking down every request over
+            # a feature that is meant to be a convenience, not a dependency.
+            app.logger.warning(
+                'Could not sync administered settings for this request', exc_info=True)
 
     # Keep every self-referential redirect on the hostname the browser used.
     #
@@ -450,6 +516,27 @@ def create_app(config_name='default'):
                     value_type='string',
                     user_id=None
                 )
+
+            # Seed app.config with administered settings now, so a WaasClient
+            # built outside a request (a scheduler job) sees them without
+            # waiting for the first request's before_request hook, below, to
+            # run. Placed inside this guard, not after it: it depends on the
+            # system_settings table existing, which under SKIP_DB_INIT (tests,
+            # `flask db upgrade`) it does not yet — the before_request hook
+            # covers every real request regardless.
+            from app import settings
+            settings.sync_to_config(app)
+
+            # sync_to_config skips the six mail_* settings — none of them
+            # carries a config_key, because applying them takes more than an
+            # app.config write (see settings.apply_mail_config). Without this
+            # call, a saved SMTP setting is correctly stored and returned by
+            # settings.get, but app.extensions['mail'] still holds the
+            # Config.MAIL_* environment defaults on every fresh process start
+            # until something calls settings.set on a mail_* key again —
+            # which, under gunicorn's preload_app, is the single arbiter
+            # process whose Mail state every forked worker inherits.
+            settings.apply_mail_config(app)
 
     # Start scheduler (avoid double-start in debug reloader; skip under pytest)
     if (not app.debug or os.environ.get('WERKZEUG_RUN_MAIN') == 'true') \

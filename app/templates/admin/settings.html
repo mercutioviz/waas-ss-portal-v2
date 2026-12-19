@@ -1,0 +1,210 @@
+{% extends "base.html" %}
+{% from "macros/page.html" import breadcrumbs %}
+{% block title %}{{ _('Settings') }} — WaaS Portal{% endblock %}
+
+{% block breadcrumbs %}
+{{ breadcrumbs([
+    (_('Dashboard'), url_for('main.dashboard')),
+    (_('Admin'), url_for('admin.index')),
+    (_('Settings'), None)
+]) }}
+{% endblock %}
+
+{#
+    Every field on this page is generated from `app.settings_registry`
+    (`registry` + `groups`), never named by hand. A setting added to the
+    registry gets a form field (`SystemSettingsForm` builds itself the same
+    way) and a row here with no edit to either, and the two cannot drift —
+    see "Form-template sync" in CLAUDE.md.
+#}
+
+{% macro default_display(setting) -%}
+{%- if setting.value_type == 'bool' -%}
+{{ _('enabled') if setting.default else _('disabled') }}
+{%- elif setting.default is none or setting.default == '' -%}
+{{ _('(empty)') }}
+{%- else -%}
+{{ setting.default }}
+{%- endif -%}
+{%- endmacro %}
+
+{#
+    Errors that belong to no registry field, and so have nowhere to go in the
+    per-setting loop below: the CSRF token's, and any form-level error
+    (WTForms files those under the `None` key of `form.errors`).
+
+    Without this the commonest failure on this page is invisible. The token
+    expires after `WTF_CSRF_TIME_LIMIT`, an hour by default, and a page left
+    open that long is the normal case here — this feature ships an
+    eight-hour session precisely so admins can leave tabs open. The save
+    would come back flashing "Nothing was saved" with no error anywhere on
+    the page. A raw "The CSRF token has expired." would not help much
+    either, so the token's own errors are replaced by a line that says what
+    to do about it.
+
+    Rendered twice (top of the form and beside Save) on purpose: the page is
+    several screens long and the admin is at the bottom when they click Save.
+
+    Reads through `form.errors` rather than `form.csrf_token.errors`: with
+    `WTF_CSRF_ENABLED` false — which is how the whole test suite posts, and
+    how a deployment that turned CSRF off would run — flask-wtf never adds
+    the field at all, and naming it would make this macro raise an
+    UndefinedError on a page that has no error to show.
+#}
+{% macro form_level_errors(form, registry) -%}
+{%- set csrf_errors = form.errors.get('csrf_token') -%}
+{%- set ns = namespace(other=[]) -%}
+{%- for name, errors in form.errors.items() -%}
+{%- if name != 'csrf_token' and name not in registry -%}
+{%- set ns.other = ns.other + errors -%}
+{%- endif -%}
+{%- endfor -%}
+{%- if csrf_errors or ns.other %}
+<div class="alert alert-danger" role="alert">
+    <i class="bi bi-exclamation-triangle"></i>
+    {% if csrf_errors %}
+    {{ _('The security token for this page is no longer valid, usually because '
+         'the page was left open for more than an hour. Nothing was saved. '
+         'Reload this page and make your changes again.') }}
+    {% endif %}
+    {% for error in ns.other %}
+    <div>{{ error }}</div>
+    {% endfor %}
+</div>
+{%- endif %}
+{%- endmacro %}
+
+{% macro apply_badge(setting) -%}
+{%- if setting.apply_mode == 'restart' -%}
+<span class="badge bg-warning text-dark">{{ _('Restart required') }}</span>
+{%- else -%}
+{#- 'live' and 'reinit' read the same to an admin: the mail settings'
+    reinit hook rebuilds Flask-Mail during the save itself, so in both
+    cases the new value is in force by the time the page comes back. -#}
+<span class="badge bg-light text-muted border">{{ _('Takes effect on save') }}</span>
+{%- endif -%}
+{%- endmacro %}
+
+{% block content %}
+<div class="d-flex justify-content-between align-items-center mt-4 mb-3">
+    <h2 class="mb-0"><i class="bi bi-sliders"></i> {{ _('Settings') }}</h2>
+</div>
+
+<div class="alert alert-light border small">
+    <i class="bi bi-info-circle"></i>
+    {{ _('These values are stored in the database and override the ones the service '
+         'starts with. Each field shows the default it falls back to; Reset deletes '
+         'the stored value rather than writing the default into it, so the setting '
+         'keeps tracking the default if a later release changes it.') }}
+</div>
+
+<form method="post">
+    {{ form.hidden_tag() }}
+    {{ form_level_errors(form, registry) }}
+
+    {% for group_key, group_label in groups %}
+    <div class="card mb-4">
+        <div class="card-header"><h5 class="mb-0">{{ group_label }}</h5></div>
+        <div class="card-body">
+            {% for key, setting in registry.items() if setting.group == group_key %}
+            {% set field = form[key] %}
+            <div class="mb-3 pb-3 border-bottom">
+                <div class="d-flex justify-content-between align-items-start gap-3">
+                    <label class="form-label fw-semibold mb-1" for="{{ field.id }}">{{ field.label.text }}</label>
+                    <div class="text-nowrap">
+                        {{ apply_badge(setting) }}
+                        {% if setting.value_type != 'encrypted' %}
+                        {#- No reset for an encrypted setting: its "default" is
+                            whatever the environment held at startup, so a reset
+                            would quietly restore an old password instead of
+                            clearing anything. The route refuses the key too. -#}
+                        {#- The confirm lives on the button, not on the shared
+                            form below, so it can name the setting being reset
+                            and warn that a reset navigates away — any edit
+                            made on this page since the last save is discarded.
+                            `|tojson` builds the JS string literal, which is
+                            what makes a label containing a quote (e.g.
+                            '"Remember me" duration') safe here. `|striptags`
+                            runs first and is not cosmetic: Jinja's `_()`
+                            returns Markup under autoescape, so `%(label)s`
+                            is interpolated through `Markup.__mod__` and that
+                            same label arrives as `&#34;Remember me&#34;`.
+                            `striptags` undoes that one escaping pass, and
+                            `tojson` — which escapes `<`, `>`, `&` and quotes
+                            on its way out — is what the browser actually
+                            reads. -#}
+                        <button type="submit" form="settings-reset" name="key" value="{{ key }}"
+                                class="btn btn-sm btn-link text-decoration-none p-0 ms-2"
+                                title="{{ _('Reset to default') }}"
+                                onclick='return confirm({{ _('Reset "%(label)s" to its default? Any unsaved changes on this page will be lost.', label=setting.label)|striptags|tojson }});'>
+                            <i class="bi bi-arrow-counterclockwise"></i> {{ _('Reset') }}
+                        </button>
+                        {% endif %}
+                    </div>
+                </div>
+
+                {% if setting.value_type == 'bool' %}
+                <div class="form-check form-switch">
+                    {{ field(class='form-check-input' + (' is-invalid' if field.errors else '')) }}
+                </div>
+                {% elif setting.value_type == 'int' %}
+                {{ field(class='form-control' + (' is-invalid' if field.errors else ''),
+                         min=setting.minimum, max=setting.maximum) }}
+                {% elif setting.value_type == 'encrypted' %}
+                {{ field(class='form-control' + (' is-invalid' if field.errors else ''),
+                         autocomplete='new-password',
+                         placeholder=_('Leave empty to keep the current value')) }}
+                {% else %}
+                {{ field(class='form-control' + (' is-invalid' if field.errors else '')) }}
+                {% endif %}
+
+                {% for error in field.errors %}
+                <div class="invalid-feedback d-block">{{ error }}</div>
+                {% endfor %}
+
+                <div class="form-text">
+                    {{ setting.help_text }}
+                    {#- No `Default:` line for an encrypted setting either:
+                        `mail_password`'s registry default *is*
+                        `Config.MAIL_PASSWORD`, so printing it would put the
+                        SMTP password in a <code> block on this page. -#}
+                    {% if setting.value_type != 'encrypted' %}
+                    <span class="text-nowrap">{{ _('Default:') }} <code>{{ default_display(setting) }}</code></span>
+                    {% endif %}
+                    {% if setting.minimum is not none and setting.maximum is not none %}
+                    <span class="text-nowrap">{{ _('Range: %(min)s–%(max)s', min=setting.minimum, max=setting.maximum) }}</span>
+                    {% endif %}
+                </div>
+            </div>
+            {% endfor %}
+
+            {% if group_key == 'mail' %}
+            {#- The test-email action is its own POST to its own route, so it
+                lives in a separate <form> below — HTML forms cannot nest —
+                and this button joins it by id. -#}
+            <button type="submit" form="settings-test-email" class="btn btn-outline-primary">
+                <i class="bi bi-envelope"></i> {{ _('Send test email') }}
+            </button>
+            <div class="form-text">{{ _('Sends a message to your own address using the saved settings above.') }}</div>
+            {% endif %}
+        </div>
+    </div>
+    {% endfor %}
+
+    <div class="mb-5">
+        {{ form_level_errors(form, registry) }}
+        {{ form.submit(class='btn btn-primary') }}
+    </div>
+</form>
+
+{# Both of these are outside the settings form on purpose: a form cannot
+   contain another form, so the buttons above join them with the HTML
+   `form` attribute instead. #}
+<form id="settings-reset" method="post" action="{{ url_for('admin.settings_reset') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+</form>
+
+<form id="settings-test-email" method="post" action="{{ url_for('admin.settings_test_email') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+</form>
+{% endblock %}

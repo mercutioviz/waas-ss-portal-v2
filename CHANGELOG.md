@@ -8,6 +8,84 @@ Format loosely follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 ## [Unreleased]
 
+### Added — Admin-configurable settings, and the session timeout they were built to fix
+
+The portal's owner kept coming back to a browser tab after being away and
+having to log in again, several times a day, at no predictable interval. That
+alone would have been a one-line config change, but fixing it properly needed
+the session lifetime to be administrable rather than re-hardcoded — so the
+plumbing was built once for a whole tier of settings, and the session fix is
+the one that actually mattered.
+
+- **`/admin/settings`** — one page, grouped into cards (session and
+  authentication, data retention, email/SMTP, branding, WaaS API client),
+  backed by `app/settings_registry.py` as the single source of truth for what
+  exists, its default, its bounds and what it means. Values are stored in
+  `system_settings` and read through `app/settings.py`, which caches the
+  effective value per app and resolves cache → stored row → registry default,
+  logging and falling back to the default rather than ever propagating a bad
+  stored value into `app.config`. A per-setting reset button restores the
+  registry default by deleting the stored row (so a later release's new
+  default is picked up rather than pinned); a "send test email" button proves
+  the stored SMTP settings work without waiting for a real password reset.
+- **Session lifetime defaults to 480 minutes (8 hours)**, with a 2-minute
+  expiry warning, both now administrable instead of the old hardcoded 30/2.
+  The "Remember me" cookie now expires after 14 days instead of inheriting
+  Flask-Login's 365-day default (`config.py` never set
+  `REMEMBER_COOKIE_DURATION` itself, so the 365 days was never a number
+  anyone chose).
+- **Two session defects, found while building the above, explain the "random
+  amount of time" complaint:**
+  - `app/static/js/app.js` navigated the tab straight to `/auth/logout` after
+    30 minutes of no `click`/`keypress`/`mousemove`/`scroll`. That route
+    calls `logout_user()`, which clears the remember-me cookie too — so
+    checking "Remember me" never actually protected anyone from this timer.
+  - Activity reset the *client-side* countdown but never told the server;
+    only clicking "Continue Session" in the warning modal called
+    `/auth/keepalive`. So moving the mouse at minute 27 rearmed the browser
+    for another full 30 minutes while the server-side session cookie kept
+    ageing on its own schedule set at login — and the session died with the
+    warning modal never shown, because the client thought it had just been
+    reset. Browser throttling of `setTimeout` in a backgrounded tab explains
+    the rest of the variability in how long it took. Activity now also sends
+    a throttled keepalive to the server (at most once a minute, via
+    `/auth/keepalive`), so the two clocks can't drift apart.
+- The SMTP password joins the credentials a `SECRET_KEY` rotation would
+  orphan — see the `SECRET_KEY` row in CLAUDE.md's Paths & names table.
+
+### Known limitations
+
+- **`public_base_url` validation is shape-only.** It rejects non-`https`,
+  userinfo, whitespace, a path, a query or a fragment — but it cannot tell
+  the edge-fronted hostname from the one that resolves straight to this
+  origin. Per CLAUDE.md's Hostnames section, the wrong-but-well-formed name
+  is exactly the silent downgrade that routes a visitor around the WAF.
+  "Validated" is not "safe"; the protection is the field's help text and the
+  admin's care.
+- **The settings page renders English labels under any locale.**
+  `app/settings_registry.py` is deliberately Flask-free, so its `label` and
+  `help_text` are not `_l()`-wrapped. The page chrome translates; the field
+  labels and help text do not.
+- **CSRF is enforced on the settings page's own two non-`FlaskForm` POSTs**
+  (`/admin/settings/reset`, `/admin/settings/test-email`, both checked by
+  `_csrf_token_is_valid()` in `app/routes/admin.py`) **but remains
+  unenforced on every other non-`FlaskForm` POST in the app** — storage,
+  migration and their siblings still carry a decorative `csrf_token` input
+  with no route-side check, as already noted at `app/routes/migration.py:68`.
+  Closing that gap app-wide is its own job.
+- **The CSRF token expires after an hour** (flask-wtf's `WTF_CSRF_TIME_LIMIT`
+  default of 3600 seconds, not overridden here), so a settings page left open
+  longer has to be reloaded before anything on it can be submitted. This
+  affects **all three** of the page's actions, Save included —
+  `SystemSettingsForm` is a `FlaskForm`, so WTForms checks its token as part
+  of `validate_on_submit()`. Reset and Send test email flash "That request
+  could not be verified"; Save re-renders the page with a banner at the top
+  of the form and beside the Save button saying the token is no longer valid
+  and to reload. Nothing is saved either way, and nothing is lost but the
+  edits made since the page was opened. Raising the limit is an app-wide
+  change affecting every form in the portal, so it is deliberately not made
+  here.
+
 ### Fixed — Every scheduled job was running twice
 
 Found while reviewing portal health on 2026-12-17: in production the arbiter
